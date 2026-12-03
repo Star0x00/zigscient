@@ -2161,7 +2161,7 @@ static inline zig_u128 zig_u128_intCast_i8(int8_t arg) {
     return zig_make_u128(UINT8_C(0), (uint8_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_i8(int8_t arg) {
-    return zig_make_i128(zig_shr_i64(arg, 63), (uint8_t)arg);
+    return zig_make_i128(zig_shr_i64(arg, 63), (uint64_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_u8(uint8_t arg) {
     return zig_make_i128(INT8_C(0), arg);
@@ -2174,7 +2174,7 @@ static inline zig_u128 zig_u128_intCast_i16(int16_t arg) {
     return zig_make_u128(UINT16_C(0), (uint16_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_i16(int16_t arg) {
-    return zig_make_i128(zig_shr_i64(arg, 63), (uint16_t)arg);
+    return zig_make_i128(zig_shr_i64(arg, 63), (uint64_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_u16(uint16_t arg) {
     return zig_make_i128(INT16_C(0), arg);
@@ -2187,7 +2187,7 @@ static inline zig_u128 zig_u128_intCast_i32(int32_t arg) {
     return zig_make_u128(UINT32_C(0), (uint32_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_i32(int32_t arg) {
-    return zig_make_i128(zig_shr_i64(arg, 63), (uint32_t)arg);
+    return zig_make_i128(zig_shr_i64(arg, 63), (uint64_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_u32(uint32_t arg) {
     return zig_make_i128(INT32_C(0), arg);
@@ -6661,7 +6661,6 @@ static inline void zig_msvc_atomic_store_i128(zig_i128 volatile* obj, zig_i128 a
 #endif
 
 static inline void* zig_e_zig_windows_teb(void) zig_mangled(zig_e_zig_windows_teb, "zig_windows_teb");
-static inline void* zig_e_zig_windows_peb(void) zig_mangled(zig_e_zig_windows_peb, "zig_windows_peb");
 
 #if defined(zig_thumb)
 
@@ -6699,16 +6698,6 @@ static inline void* zig_e_zig_windows_teb(void) {
     return teb;
 }
 
-static inline void* zig_e_zig_windows_peb(void) {
-    void* peb = 0;
-#if defined(zig_msvc)
-    peb = (void*)__readfsdword(0x30);
-#elif defined(zig_gnuc_asm)
-    __asm__ ("movl %%fs:0x30, %[ptr]" : [ptr] "=r" (peb));
-#endif
-    return peb;
-}
-
 #elif defined(zig_x86_64)
 
 static inline void* zig_e_zig_windows_teb(void) {
@@ -6719,16 +6708,6 @@ static inline void* zig_e_zig_windows_teb(void) {
     __asm__ ("movq %%gs:0x30, %[ptr]" : [ptr] "=r" (teb));
 #endif
     return teb;
-}
-
-static inline void* zig_e_zig_windows_peb(void) {
-    void* peb = 0;
-#if defined(zig_msvc)
-    peb = (void*)__readgsqword(0x60);
-#elif defined(zig_gnuc_asm)
-    __asm__ ("movq %%gs:0x60, %[ptr]" : [ptr] "=r" (peb));
-#endif
-    return peb;
 }
 
 #endif
