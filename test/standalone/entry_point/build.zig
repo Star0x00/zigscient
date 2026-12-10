@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) !void {
         // really just trying to make sure that the compiler *frontend* respects `-fentry` and
         // includes it in the cache manifest, just test for a target where it works.
         .target = target,
-        .optimize = .fast, // non-Debug build for reproducible output
+        .optimize = .fast, // non-debug build for reproducible output
         .root_source_file = b.path("main.zig"),
     });
 
@@ -43,12 +43,12 @@ pub fn build(b: *std.Build) !void {
     });
 
     const diff_cmd = b.addRunArtifact(check_differ_exe);
-    diff_cmd.addFileArg(exe_foo.getEmittedBin());
-    diff_cmd.addFileArg(exe_bar.getEmittedBin());
+    diff_cmd.addFileArg2(exe_foo.getEmittedBin(), .{});
+    diff_cmd.addFileArg2(exe_bar.getEmittedBin(), .{});
     diff_cmd.expectExitCode(0);
 
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
     test_step.dependOn(&diff_cmd.step);
 }
 const std = @import("std");

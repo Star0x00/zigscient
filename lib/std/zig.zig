@@ -392,17 +392,6 @@ pub const Subsystem = enum {
 
 pub const CompressDebugSections = enum(u2) { none, zlib, zstd };
 
-pub const RcIncludes = enum(u2) {
-    /// Use MSVC if available, fall back to MinGW.
-    any,
-    /// Use MSVC include paths (MSVC install + Windows SDK, must be present on the system).
-    msvc,
-    /// Use MinGW include paths (distributed with Zig).
-    gnu,
-    /// Do not use any autodetected include paths.
-    none,
-};
-
 /// Renders a `std.Target.Cpu` value into a textual representation that can be parsed
 /// via the `-mcpu` flag passed to the Zig compiler.
 /// Appends the result to `buffer`.
@@ -1684,6 +1673,33 @@ pub fn findZigLibDirFromSelfExe(
             .handle = sub_directory.handle,
             .path = if (resolved.len == 0) null else resolved,
         };
+    }
+    return error.FileNotFound;
+}
+
+/// Returns path to langref.html if found.
+pub fn findDocFromExe(
+    arena: Allocator,
+    io: Io,
+    self_exe_path: []const u8,
+) ![]const u8 {
+    const cwd = Dir.cwd();
+    var cur_path: []const u8 = self_exe_path;
+    while (Dir.path.dirname(cur_path)) |dirname| : (cur_path = dirname) {
+        const search_paths: [3][]const []const u8 = .{
+            &.{ dirname, "doc", "langref.html" },
+            &.{ dirname, "doc", "zig", "langref.html" },
+            &.{ dirname, "share", "doc", "zig", "langref.html" },
+        };
+        for (&search_paths) |search_path| {
+            const test_path = try Dir.path.join(arena, search_path);
+            if (cwd.access(io, test_path, .{ .read = true })) |_| {
+                return test_path;
+            } else |err| switch (err) {
+                error.FileNotFound, error.AccessDenied => continue,
+                else => |e| return e,
+            }
+        }
     }
     return error.FileNotFound;
 }

@@ -1,0 +1,410 @@
+//! Server lifecycle (`initialize`, `initialized`, `shutdown`, `exit`),
+//! dynamic capability registration, configuration, and workspace management.
+
+const std = @import("std");
+
+const ls_kit = @import("ls-kit");
+const types = ls_kit.lsp.types;
+const Server = @import("Server.zig");
+const Error = Server.Error;
+const Workspace = @import("Workspace.zig");
+const capabilities = @import("capabilities.zig");
+const settings = ls_kit.settings;
+const request_ids = @import("../util/request_ids.zig");
+const transport = @import("transport.zig");
+const uri_util = ls_kit.uri_util;
+const tracy = @import("tracy");
+const BuildOnSaveSupport = @import("../build_system_support/protocol.zig").BuildOnSaveSupport;
+
+const log = std.log.scoped(.ls_server);
+
+pub fn initializeHandler(server: *Server, arena: std.mem.Allocator, request: types.InitializeParams) Error!types.InitializeResult {
+    const old_cancel_protect = server.io.swapCancelProtection(.blocked);
+    defer _ = server.io.swapCancelProtection(old_cancel_protect);
+
+    const parsed = try capabilities.parse(server.allocator, request, server.offset_encoding);
+    server.client_capabilities = parsed.client;
+    server.offset_encoding = parsed.offset_encoding;
+    server.diagnostics_collection.offset_encoding = parsed.offset_encoding;
+    if (parsed.work_done_progress) |work_done_progress| {
+        server.document_store.lsp_capabilities.supports_work_done_progress = work_done_progress;
+    }
+    server.document_store.lsp_capabilities.supports_semantic_tokens_refresh = parsed.semantic_tokens_refresh;
+    server.document_store.lsp_capabilities.supports_inlay_hints_refresh = parsed.inlay_hints_refresh;
+
+    if (request.workspaceFolders) |workspace_folders| {
+        for (workspace_folders) |folder| {
+            try addWorkspace(server, folder.uri);
+        }
+    }
+
+    server.status = .initializing;
+
+    {
+        for (server.pending_show_messages.items) |params| {
+            if (transport.sendToClientNotification(server, "window/showMessage", params)) |json_message| {
+                server.allocator.free(json_message);
+            } else |err| {
+                log.warn("failed to show message: {}", .{err});
+            }
+        }
+        for (server.pending_show_messages.items) |params| server.allocator.free(params.message);
+        server.pending_show_messages.clearAndFree(server.allocator);
+    }
+
+    if (request.initializationOptions) |initialization_options| {
+        if (std.json.parseFromValueLeaky(settings.UnresolvedSettings, arena, initialization_options, .{
+            .ignore_unknown_fields = true,
+        })) |*new_settings| {
+            try server.settings_manager.setSettings(.lsp_initialization, new_settings);
+            if (server.client_capabilities.supports_configuration) {
+                // Do not resolve settings until we received `workspace/configuration`.
+            } else {
+                try settings.resolveSettings(server);
+            }
+        } else |err| {
+            log.err("failed to read initialization_options: {}", .{err});
+        }
+    }
+
+    return capabilities.initializeResult(server.offset_encoding, parsed.support_full_semantic_tokens);
+}
+
+pub fn initializedHandler(server: *Server, arena: std.mem.Allocator, notification: types.InitializedParams) Error!void {
+    _ = notification;
+
+    if (server.status != .initializing) {
+        log.warn("received a initialized notification but the server has not send a initialize request!", .{});
+    }
+
+    server.status = .initialized;
+
+    if (server.client_capabilities.supports_configuration and
+        server.client_capabilities.supports_workspace_did_change_configuration_dynamic_registration)
+    {
+        try registerCapability(server, "workspace/didChangeConfiguration", null);
+    }
+
+    if (server.client_capabilities.supports_workspace_did_change_watched_files) {
+        // `{ "watchers": [ { "globPattern": "**/*.{zig,zon}" } ] }`
+        var watcher: std.json.ObjectMap = .empty;
+        try watcher.putNoClobber(arena, "globPattern", .{ .string = "**/*.{zig,zon}" });
+        var watchers_arr: std.json.Array = try .initCapacity(arena, 1);
+        watchers_arr.appendAssumeCapacity(.{ .object = watcher });
+        var fs_watcher_obj: std.json.ObjectMap = .empty;
+        try fs_watcher_obj.putNoClobber(arena, "watchers", .{ .array = watchers_arr });
+        const json_val: std.json.Value = .{ .object = fs_watcher_obj };
+
+        try registerCapability(server, "workspace/didChangeWatchedFiles", json_val);
+    }
+
+    if (server.client_capabilities.supports_configuration) {
+        // We defer calling `settings.resolveSettings` until after workspace configuration has been received.
+        try requestConfiguration(server, .initialized);
+    } else {
+        // The client does not support the `workspace/configuration` (pull model) request
+        // and it is unknown whether the client will use the
+        // `workspace/didChangeConfiguration` (push model) notification instead.
+        // In case they don't, we resolve settings early and re-resolve if push model is used.
+        try settings.resolveSettings(server);
+    }
+}
+
+pub fn shutdownHandler(server: *Server, _: std.mem.Allocator, _: void) Error!?void {
+    if (server.status != .initialized) return error.InvalidRequest; // received a shutdown request but the server is not initialized!
+    server.status = .shutdown;
+
+    // The response to this request is still written (responses are never
+    // dropped), but from here on the server stops announcing anything, including
+    // the output of tasks that are still in flight. See
+    // `Server.clientWritesClosed`; the LSP spec leaves the server free to stay
+    // silent after `shutdown` and forbids the client from sending anything but
+    // `exit`.
+    server.client_writes_closed.store(true, .release);
+}
+
+pub fn exitHandler(server: *Server, _: std.mem.Allocator, _: void) Error!void {
+    server.status = switch (server.status) {
+        // The LSP specification: exit with failure unless `shutdown` was received first.
+        // `.uninitialized` is a legal place to receive `exit` (see `validateMessage`).
+        .uninitialized, .initialized => .exiting_failure,
+        .shutdown => .exiting_success,
+        // `.initializing` is rejected by `validateMessage`; the exiting states are terminal.
+        else => unreachable,
+    };
+}
+
+pub fn registerCapability(server: *Server, method: []const u8, registersOptions: ?types.LSPAny) Error!void {
+    const id = try std.fmt.allocPrint(server.allocator, request_ids.register_format, .{method});
+    defer server.allocator.free(id);
+
+    log.debug("Dynamically registering method '{s}'", .{method});
+
+    const json_message = try transport.sendToClientRequest(
+        server,
+        .{ .string = id },
+        "client/registerCapability",
+        types.Registration.Params{ .registrations = &.{
+            .{
+                .id = id,
+                .method = method,
+                .registerOptions = registersOptions,
+            },
+        } },
+    );
+    server.allocator.free(json_message);
+}
+
+/// Why a `workspace/configuration` request is being sent. Only used for logging.
+pub const ConfigurationRequestReason = enum {
+    initialized,
+    did_change_configuration,
+    /// Re-request triggered by a change that arrived while one was in flight.
+    coalesced,
+};
+
+/// Request settings with the `workspace/configuration` request.
+///
+/// At most one request is in flight. A change that arrives while waiting for the
+/// response is remembered and answered by exactly one follow-up request, issued
+/// from `Server.handleResponse` once the response has been handled. Without this
+/// a client that sends one `didChangeConfiguration` per setting produces an
+/// unbounded queue of requests, and every one of them re-resolves all settings.
+pub fn requestConfiguration(server: *Server, reason: ConfigurationRequestReason) Error!void {
+    if (server.config_request_in_flight) {
+        if (!server.config_request_pending) {
+            server.config_request_pending = true;
+            log.debug("configuration: request already in flight, will re-request once it is answered", .{});
+        }
+        return;
+    }
+
+    server.config_request_seq += 1;
+    server.config_request_in_flight = true;
+    // Any send supersedes a remembered change, so a dropped follow-up cannot
+    // leave the flag stuck.
+    server.config_request_pending = false;
+    log.debug("configuration: request #{d} sent ({t})", .{ server.config_request_seq, reason });
+
+    const configuration_items: [1]types.workspace.configuration.Item = .{
+        .{
+            .section = "zls",
+            .scopeUri = if (server.workspaces.items.len == 1) server.workspaces.items[0].uri else null,
+        },
+    };
+
+    const json_message = transport.sendToClientRequest(
+        server,
+        .{ .string = request_ids.configuration },
+        "workspace/configuration",
+        types.workspace.configuration.Params{
+            .items = &configuration_items,
+        },
+    ) catch |err| {
+        // Never leave the server waiting for a request that was not sent.
+        server.config_request_in_flight = false;
+        return err;
+    };
+    server.allocator.free(json_message);
+}
+
+/// Handle the response of the `workspace/configuration` request.
+pub fn handleConfiguration(server: *Server, json: std.json.Value) error{ Canceled, OutOfMemory }!void {
+    const tracy_zone = tracy.trace(@src());
+    defer tracy_zone.end();
+
+    const result: std.json.Value = switch (json) {
+        .array => |arr| blk: {
+            if (arr.items.len != 1) {
+                log.err("Response to 'workspace/configuration' expects an array of size 1 but received {d}", .{arr.items.len});
+                break :blk null;
+            }
+            break :blk switch (arr.items[0]) {
+                .object => arr.items[0],
+                .null => null,
+                else => {
+                    log.err("Response to 'workspace/configuration' expects an array of objects but got an array of {t}.", .{json});
+                    break :blk null;
+                },
+            };
+        },
+        else => blk: {
+            log.err("Response to 'workspace/configuration' expects an array but received {t}", .{json});
+            break :blk null;
+        },
+    } orelse {
+        try settings.resolveSettings(server);
+        return;
+    };
+
+    var arena_allocator: std.heap.ArenaAllocator = .init(server.allocator);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    var new_settings = std.json.parseFromValueLeaky(
+        settings.UnresolvedSettings,
+        arena,
+        result,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| {
+        log.err("Failed to parse response from 'workspace/configuration': {}", .{err});
+        try settings.resolveSettings(server);
+        return;
+    };
+
+    const maybe_root_dir: ?[]const u8 = dir: {
+        if (server.workspaces.items.len != 1) break :dir null;
+        break :dir uri_util.toFsPath(arena, server.workspaces.items[0].uri) catch |err| {
+            log.err("failed to parse root uri for workspace {s}: {}", .{
+                server.workspaces.items[0].uri, err,
+            });
+            break :dir null;
+        };
+    };
+
+    inline for (settings.file_system_settings) |file_setting| {
+        const field: *?[]const u8 = &@field(new_settings, file_setting.name);
+        if (field.*) |maybe_relative| resolve: {
+            if (maybe_relative.len == 0) break :resolve;
+            if (std.fs.path.isAbsolute(maybe_relative)) break :resolve;
+
+            const root_dir = maybe_root_dir orelse {
+                log.err("relative path only supported for {s} with exactly one workspace", .{file_setting.name});
+                break;
+            };
+
+            const absolute = try std.fs.path.resolve(arena, &.{
+                root_dir, maybe_relative,
+            });
+
+            field.* = absolute;
+        }
+    }
+
+    try server.settings_manager.setSettings(.lsp_configuration, &new_settings);
+    try settings.resolveSettings(server);
+}
+
+pub fn addWorkspace(
+    server: *Server,
+    uri: types.URI,
+) error{ OutOfMemory, Canceled }!void {
+    try server.workspaces.ensureUnusedCapacity(server.allocator, 1);
+    server.workspaces.appendAssumeCapacity(try Workspace.init(
+        server,
+        uri,
+    ));
+
+    log.info("Added Workspace: {q}", .{uri});
+
+    // if (BuildOnSaveSupport.isSupportedComptime() and
+    //     // Don't initialize build on save until initialization finished.
+    //     // If the client supports the `workspace/configuration` request, wait
+    //     // until we have received workspace configuration from the server.
+    //     (server.status == .initialized and !server.client_capabilities.supports_configuration))
+    // {
+    //     try server.workspaces.items[server.workspaces.items.len - 1].refreshBuildOnSave(.{
+    //         .server = server,
+    //         .restart = false,
+    //     });
+    // }
+}
+
+pub fn removeWorkspace(server: *Server, uri: types.URI) void {
+    for (server.workspaces.items, 0..) |workspace, i| {
+        if (std.mem.eql(u8, workspace.uri, uri)) {
+            var removed_workspace = server.workspaces.swapRemove(i);
+            removed_workspace.deinit(server.allocator);
+            log.info("Removed Workspace: {q}", .{uri});
+            break;
+        }
+    } else {
+        log.warn("Failed to remove Workspace: {q}: Not Found", .{uri});
+    }
+}
+
+pub fn didChangeWatchedFilesHandler(server: *Server, arena: std.mem.Allocator, notification: types.workspace.did_change_watched_files.Params) Error!void {
+    var num_files_updated: usize = 0;
+    for (notification.changes) |change| {
+        const file_path = uri_util.toFsPath(arena, change.uri) catch |err| switch (err) {
+            error.UnsupportedScheme => continue,
+            else => {
+                log.err("failed to parse URI '{s}': {}", .{ change.uri, err });
+                continue;
+            },
+        };
+        const file_extension = std.fs.path.extension(file_path);
+        if (!std.mem.eql(u8, file_extension, ".zig") and !std.mem.eql(u8, file_extension, ".zon")) continue;
+
+        switch (change.type) {
+            .Created, .Changed, .Deleted => |kind| {
+                if (try server.document_store.refreshDocumentFromFileSystem(change.uri, kind == .Deleted)) {
+                    num_files_updated += 1;
+                    log.debug("FileWatch: {t} : '{s}' .", .{ kind, change.uri });
+                }
+            },
+            else => {},
+        }
+    }
+    if (num_files_updated != 0) {
+        log.debug("FileWatch: Updated {d} document(s).", .{num_files_updated});
+    }
+}
+
+pub fn didChangeWorkspaceFoldersHandler(server: *Server, arena: std.mem.Allocator, notification: types.workspace.folders.DidChangeParams) Error!void {
+    _ = arena;
+
+    const old_cancel_protect = server.io.swapCancelProtection(.blocked);
+    defer _ = server.io.swapCancelProtection(old_cancel_protect);
+
+    for (notification.event.added) |folder| {
+        try addWorkspace(server, folder.uri);
+    }
+
+    for (notification.event.removed) |folder| {
+        removeWorkspace(server, folder.uri);
+    }
+}
+
+pub fn didChangeConfigurationHandler(server: *Server, arena: std.mem.Allocator, notification: types.workspace.configuration.did_change.Params) Error!void {
+    log.debug("configuration: change received (in_flight={}, pending={})", .{
+        server.config_request_in_flight, server.config_request_pending,
+    });
+
+    const changed_settings = switch (notification.settings) {
+        .null => {
+            if (server.client_capabilities.supports_configuration and
+                server.client_capabilities.supports_workspace_did_change_configuration_dynamic_registration)
+            {
+                // The client has informed us that the settings have changed.
+                // The will request them with `workspace/configuration`.
+                try requestConfiguration(server, .did_change_configuration);
+            }
+            return;
+        },
+        .object => |object| blk: {
+            if (server.client_capabilities.supports_configuration and
+                server.client_capabilities.supports_workspace_did_change_configuration_dynamic_registration)
+            {
+                log.debug("Ignoring 'workspace/didChangeConfiguration' notification in favor of 'workspace/configuration'", .{});
+                try requestConfiguration(server, .did_change_configuration);
+                return;
+            }
+            break :blk object.get("zls") orelse notification.settings;
+        },
+        else => notification.settings, // We will definitely fail to parse this
+    };
+
+    const new_settings = std.json.parseFromValueLeaky(
+        settings.UnresolvedSettings,
+        arena,
+        changed_settings,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| {
+        log.err("failed to parse 'workspace/didChangeConfiguration' response: {}", .{err});
+        return error.ParseError;
+    };
+
+    try server.settings_manager.setSettings(.lsp_configuration, &new_settings);
+    try settings.resolveSettings(server);
+}

@@ -10,7 +10,7 @@ MCPU="baseline"
 CACHE_BASENAME="zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 PREFIX="$HOME/deps/$CACHE_BASENAME"
 ZIG="$PREFIX/bin/zig"
-SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-7af934d"
+SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-239ac44"
 SPIRV_LOCK_DIR="${ZSF_LOCK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/lock}/zig-spirv"
 
 export PATH="$HOME/local/bin:$PATH"
@@ -58,7 +58,7 @@ stage3-release/bin/zig build install test docs \
   -Dversion-string="$(stage3-release/bin/zig version)" \
   -Dtarget=$TARGET \
   -Dcpu=$MCPU \
-  -Doptimize=ReleaseFast \
+  -Doptimize=fast \
   -Dstrip \
   -Duse-zig-libcxx \
   -Denable-llvm \
@@ -69,8 +69,8 @@ stage3-release/bin/zig build install test docs \
   -Dskip-non-native
 
 # Ensure that the fuzzer at least compiles.
-stage3-release/bin/zig build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=ReleaseSafe
-stage3-release/bin/zig build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=Debug
+stage3-release/bin/zig build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=safe
+stage3-release/bin/zig build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=debug
 
 # Ensure that stage3 and stage4 are byte-for-byte identical.
 echo "If the following command fails, it means nondeterminism has been"

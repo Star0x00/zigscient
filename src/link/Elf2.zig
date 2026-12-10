@@ -3348,7 +3348,7 @@ const Reloc = struct {
             .size => switch (reloc.target()) {
                 .symbol => |target_sym_id| target_sym_id.size(elf),
                 .section, .node => 0, // uses a section symbol which always have a size of 0
-            },
+            } +% reloc.addend.unsigned,
 
             .gotabs_symbol => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
@@ -6597,6 +6597,7 @@ fn initHeaders(
             ehdr.phoff = 0;
             ehdr.shoff = 0;
             ehdr.flags = switch (machine) {
+                .AARCH64 => .{ .int = 0 },
                 .LOONGARCH => .{ .loongarch = .{
                     .base_abi_modifier = switch (comp.getTarget().abi.float()) {
                         .soft => .s,
@@ -6617,7 +6618,7 @@ fn initHeaders(
                     },
                 } },
                 .X86_64 => .{ .int = 0 },
-                .AARCH64, .PPC64, .RISCV => @panic(@tagName(machine)),
+                .PPC64, .RISCV => @panic(@tagName(machine)),
             };
             ehdr.ehsize = @sizeOf(ElfN.Ehdr);
             ehdr.phentsize = @sizeOf(ElfN.Phdr);
@@ -8144,7 +8145,14 @@ const PltInfo = struct {
 
     fn fromMachine(machine: EhdrMachine) PltInfo {
         return switch (machine) {
-            .AARCH64, .PPC64, .RISCV => @panic(@tagName(machine)),
+            .AARCH64 => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 16,
+                .header_entries = 2,
+            },
+            .PPC64, .RISCV => @panic(@tagName(machine)),
             .LOONGARCH => .{
                 .got_plt = .{ .header_entries = 2 },
                 .plt_sec = null,
@@ -10827,24 +10835,42 @@ fn prelinkInner(elf: *Elf) Error!void {
 }
 
 pub fn zcuFilesReady(elf: *Elf, zcu: *const Zcu) link.Error!void {
+    const gpa = zcu.gpa;
     if (elf.shndx.debug_line == .UNDEF) return;
 
     if (elf.dwarf.modules.len == 0) {
         @branchHint(.unlikely);
-        try elf.dwarf.initModules(zcu.gpa, zcu.module_roots.count());
+        try elf.dwarf.initModules(gpa, zcu.module_roots.count());
     }
-    if (!try elf.dwarf.updateModules(zcu)) return;
-    elf.zcuFilesReadyInner(zcu) catch |err| switch (err) {
+    const umr = try elf.dwarf.updateModules(zcu);
+    if (umr == Dwarf.UpdateModulesResult.nothing_changed) return;
+    if (umr.modules_changed) elf.updateModules(zcu) catch |err| switch (err) {
         else => |e| return e,
         error.MappedFileIo => return elf.base.comp.link_diags.fail(
             "failed to write output file: {t}",
             .{elf.mf.io_err.?},
         ),
     };
-
+    if (umr.files_changed) if (elf.dwarf.debug_line.header_ni.unwrap()) |debug_line_header_ni| {
+        try debug_line_header_ni.nextMoved(gpa, &elf.mf);
+        var dlh_nw: MappedFile.Node.Writer = undefined;
+        debug_line_header_ni.writer(gpa, &elf.mf, &dlh_nw);
+        defer dlh_nw.deinit();
+        elf.resetNodeRelocs(debug_line_header_ni);
+        elf.dwarf.genDebugLineHeader(&dlh_nw, elf.base.comp.zcu.?) catch |err| switch (err) {
+            else => |e| return e,
+            error.WriteFailed => switch (dlh_nw.err.?) {
+                else => |e| return e,
+                error.MappedFileIo => return elf.base.comp.link_diags.fail(
+                    "failed to write output file: {t}",
+                    .{elf.mf.io_err.?},
+                ),
+            },
+        };
+    };
     try elf.updateSegmentLoadAddresses();
 }
-fn zcuFilesReadyInner(elf: *Elf, zcu: *const Zcu) Error!void {
+fn updateModules(elf: *Elf, zcu: *const Zcu) Error!void {
     const gpa = zcu.gpa;
     try elf.nodes.ensureUnusedCapacity(gpa, 4 * elf.dwarf.modules.len);
     for (elf.dwarf.modules, 0..) |*module, module_index| if (module.alive) {
@@ -10956,23 +10982,6 @@ fn zcuFileRootTypeReadyInner(
         else => |e| return e,
         error.WriteFailed => return dim_nw.err.?,
     };
-}
-
-fn flushFiles(elf: *Elf) Error!void {
-    const comp = elf.base.comp;
-    const gpa = comp.gpa;
-    if (elf.dwarf.debug_line.cleanHeaderChanged()) {
-        const debug_line_header_ni = elf.dwarf.debug_line.header_ni.unwrap().?;
-        try debug_line_header_ni.nextMoved(gpa, &elf.mf);
-        var dlh_nw: MappedFile.Node.Writer = undefined;
-        debug_line_header_ni.writer(gpa, &elf.mf, &dlh_nw);
-        defer dlh_nw.deinit();
-        elf.resetNodeRelocs(debug_line_header_ni);
-        elf.dwarf.genDebugLineHeader(&dlh_nw, elf.base.comp.zcu.?) catch |err| switch (err) {
-            else => |e| return e,
-            error.WriteFailed => return dlh_nw.err.?,
-        };
-    }
 }
 
 fn prepareDynamic(elf: *Elf) Error!void {
@@ -12320,18 +12329,22 @@ fn updateFuncInner(
             try debug_info_ni.nextMoved(gpa, &elf.mf);
             debug_info_ni.writer(gpa, &elf.mf, &debug.info_writer);
 
-            const debug_line_ni = dwarf_func.debug_line_ni.unwrap() orelse debug_line_ni: {
-                const debug_line_ni = elf.addNodeAssumeCapacity(
-                    try elf.shndx.debug_line.node(elf).addFloatingChild(gpa, &elf.mf, .{
-                        .enable_next_moved = true,
-                        .moved = true,
-                        .next_moved = true,
-                    }),
-                    .{ .debug_line_func = dwarf_fi },
-                );
-                dwarf_func.debug_line_ni = .wrap(debug_line_ni);
-                break :debug_line_ni debug_line_ni;
-            };
+            const debug_line_ni =
+                if (dwarf_func.debug_line_ni.unwrap()) |debug_line_ni| debug_line_ni: {
+                    try debug_line_ni.nextMoved(gpa, &elf.mf);
+                    break :debug_line_ni debug_line_ni;
+                } else debug_line_ni: {
+                    const debug_line_ni = elf.addNodeAssumeCapacity(
+                        try elf.shndx.debug_line.node(elf).addFloatingChild(gpa, &elf.mf, .{
+                            .enable_next_moved = true,
+                            .moved = true,
+                            .next_moved = true,
+                        }),
+                        .{ .debug_line_func = dwarf_fi },
+                    );
+                    dwarf_func.debug_line_ni = .wrap(debug_line_ni);
+                    break :debug_line_ni debug_line_ni;
+                };
             debug_line_ni.writer(gpa, &elf.mf, &debug.line_writer);
 
             break :debug_output .{ .{ .dwarf2 = debug }, dwarf_fi };
@@ -12341,25 +12354,23 @@ fn updateFuncInner(
             inline .eh_frame, .dwarf2 => |dwarf| dwarf.deinit(),
             .none => {},
         };
-        {
-            switch (debug_output) {
-                .dwarf => unreachable,
-                .eh_frame => |wip_func| {
-                    const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
-                    elf.resetNodeRelocs(dwarf_func.fde_ni.unwrap().?);
-                    try wip_func.startFde();
-                },
-                .dwarf2 => |debug| {
-                    const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
-                    elf.resetNodeRelocs(dwarf_func.fde_ni.unwrap().?);
-                    try debug.wip_func.startFde();
-                    elf.resetNodeRelocs(dwarf_func.debug_line_ni.unwrap().?);
-                    try debug.startDebugLine();
-                    elf.resetNodeRelocs(dwarf_func.debug_info_ni.unwrap().?);
-                    try debug.startDebugInfo();
-                },
-                .none => {},
-            }
+        switch (debug_output) {
+            .dwarf => unreachable,
+            .eh_frame => |wip_func| {
+                const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
+                elf.resetNodeRelocs(dwarf_func.fde_ni.unwrap().?);
+                try wip_func.startFde();
+            },
+            .dwarf2 => |debug| {
+                const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
+                elf.resetNodeRelocs(dwarf_func.fde_ni.unwrap().?);
+                try debug.wip_func.startFde();
+                elf.resetNodeRelocs(dwarf_func.debug_line_ni.unwrap().?);
+                try debug.startDebugLine();
+                elf.resetNodeRelocs(dwarf_func.debug_info_ni.unwrap().?);
+                try debug.startDebugInfo();
+            },
+            .none => {},
         }
         elf.resetNodeRelocs(ni);
         codegen.emitFunction(
@@ -12441,6 +12452,7 @@ pub fn lostTracking(
     decl_ni.writer(comp.gpa, &elf.mf, &di_nw);
     defer di_nw.deinit();
     elf.resetNodeRelocs(decl_ni);
+    elf.dwarf.resetNodeRelocs(decl_ni);
     elf.dwarf.lostTracking(&di_nw) catch |err| switch (err) {
         else => |e| return e,
         error.WriteFailed => unreachable,
@@ -12509,7 +12521,6 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         return error.AlreadyReported;
     }
 
-    try elf.flushFiles();
     try elf.prepareDynamic();
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}

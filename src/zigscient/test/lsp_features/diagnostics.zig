@@ -1,9 +1,10 @@
 const std = @import("std");
 const ls_kit = @import("ls-kit");
+const testing = @import("../harness/testing.zig");
 
-const helper = @import("../helper.zig");
-const Context = @import("../context.zig").Context;
-const ErrorBuilder = @import("../ErrorBuilder.zig");
+const helper = @import("../harness/helper.zig");
+const Context = @import("../harness/context.zig").Context;
+const ErrorBuilder = @import("../harness/ErrorBuilder.zig");
 
 const types = ls_kit.lsp.types;
 const offsets = ls_kit.offsets;
@@ -173,11 +174,14 @@ fn testDiagnostics(
         .source = source,
     });
 
-    context.server.config_manager.config.warn_style = options.warn_style;
-    context.server.config_manager.config.highlight_global_var_declarations = options.highlight_global_var_declarations;
+    context.server.settings_manager.settings.warn_style = options.warn_style;
+    context.server.settings_manager.settings.highlight_global_var_declarations = options.highlight_global_var_declarations;
     context.server.client_capabilities.supports_code_action_fixall = options.autofix;
     context.server.client_capabilities.supports_publish_diagnostics = true;
-    try ls_kit.diagnostics.generateDiagnostics(context.server, context.server.document_store.getHandle(uri).?);
+    try ls_kit.diagnostics.generateDiagnostics(
+        context.server.featureContext(context.arena.allocator()),
+        context.server.document_store.getHandle(uri).?,
+    );
 
     var actual_diagnostics: std.ArrayList(types.Diagnostic) = .empty;
 
@@ -188,5 +192,5 @@ fn testDiagnostics(
         &actual_diagnostics,
     );
 
-    try ls_kit.testing.expectEqual(expected_diagnostics, actual_diagnostics.items);
+    try testing.expectEqual(expected_diagnostics, actual_diagnostics.items);
 }

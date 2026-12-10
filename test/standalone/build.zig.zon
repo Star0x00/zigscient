@@ -102,9 +102,6 @@
         .load_dynamic_library = .{
             .path = "load_dynamic_library",
         },
-        .windows_resources = .{
-            .path = "windows_resources",
-        },
         .windows_entry_points = .{
             .path = "windows_entry_points",
         },
@@ -143,9 +140,6 @@
         },
         .dependency_options = .{
             .path = "dependency_options",
-        },
-        .dependencyFromBuildZig = .{
-            .path = "dependencyFromBuildZig",
         },
         .run_output_paths = .{
             .path = "run_output_paths",

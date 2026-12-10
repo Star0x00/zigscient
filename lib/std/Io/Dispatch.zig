@@ -716,7 +716,7 @@ const Cancelable = struct {
     queue: c.dispatch.queue_t,
     cancel: c.dispatch.function_t,
 
-    const fn_ptr_align = std.meta.alignment(c.dispatch.function_t);
+    const fn_ptr_align = @typeInfo(c.dispatch.function_t).pointer.alignment().toByteUnits();
     const is_blocked: c.dispatch.function_t = @ptrFromInt(fn_ptr_align * 1);
     const is_requested: c.dispatch.function_t = @ptrFromInt(fn_ptr_align * 2);
 
@@ -4601,7 +4601,7 @@ fn childKill(userdata: ?*anyopaque, child: *process.Child) void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     defer ev.childCleanup(child);
     const pid = child.id.?;
-    while (true) switch (c.errno(c.kill(pid, .TERM))) {
+    while (true) switch (c.errno(c.kill(pid, .KILL))) {
         .SUCCESS => break,
         .INTR => {},
         .PERM => return,

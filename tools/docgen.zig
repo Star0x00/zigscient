@@ -286,7 +286,7 @@ fn parseError(tokenizer: *Tokenizer, token: Token, comptime fmt: []const u8, arg
 
 fn assertToken(tokenizer: *Tokenizer, token: Token, id: Token.Id) !void {
     if (token.id != id) {
-        return parseError(tokenizer, token, "expected {s}, found {s}", .{ @tagName(id), @tagName(token.id) });
+        return parseError(tokenizer, token, "expected {t}, found {t}", .{ id, token.id });
     }
 }
 
@@ -348,7 +348,7 @@ const Node = union(enum) {
 const Toc = struct {
     nodes: []Node,
     toc: []u8,
-    urls: std.StringHashMap(Token),
+    urls: std.hash_map.String(Token),
 };
 
 const Action = enum {
@@ -357,8 +357,8 @@ const Action = enum {
 };
 
 fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
-    var urls = std.StringHashMap(Token).init(gpa);
-    errdefer urls.deinit();
+    var urls: std.hash_map.String(Token) = .empty;
+    errdefer urls.deinit(gpa);
 
     var header_stack_size: usize = 0;
     var last_action: Action = .open;
@@ -435,7 +435,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                             .n = header_stack_size + 1, // highest-level section headers start at h2
                         },
                     });
-                    if (try urls.fetchPut(urlized, tag_token)) |kv| {
+                    if (try urls.fetchPut(gpa, urlized, tag_token)) |kv| {
                         parseError(tokenizer, tag_token, "duplicate header url: #{s}", .{urlized}) catch {};
                         parseError(tokenizer, kv.value, "other tag here", .{}) catch {};
                         return error.ParseError;
@@ -1063,9 +1063,8 @@ fn genHtml(
                 try printSourceBlock(allocator, tokenizer, out, syntax_block, null);
             },
             .Code => |code| {
-                const out_basename = try allocator.print("{s}.out", .{
-                    Dir.path.stem(code.name),
-                });
+                const without_ext = code.name[0 .. code.name.len - Dir.path.extension(code.name).len];
+                const out_basename = try allocator.print("{s}.out", .{without_ext});
                 defer allocator.free(out_basename);
 
                 const out_path: Path = .{

@@ -1,8 +1,8 @@
 const std = @import("std");
 const ls_kit = @import("ls-kit");
 
-const Context = @import("../context.zig").Context;
-const ErrorBuilder = @import("../ErrorBuilder.zig");
+const Context = @import("../harness/context.zig").Context;
+const ErrorBuilder = @import("../harness/ErrorBuilder.zig");
 
 const types = ls_kit.lsp.types;
 const offsets = ls_kit.offsets;
@@ -457,7 +457,7 @@ test "std.ArrayList" {
 test "std.ArrayHashMap" {
     try testCompletion(
         \\const std = @import("std");
-        \\const map: std.StringArrayHashMapUnmanaged(void) = undefined;
+        \\const map: std.array_hash_map.String(void) = undefined;
         \\const key = map.getKey("");
         \\const foo = key.?.<cursor>
     , &.{
@@ -467,7 +467,7 @@ test "std.ArrayHashMap" {
     try testCompletion(
         \\const std = @import("std");
         \\const S = struct { alpha: u32 };
-        \\const map: std.AutoArrayHashMapUnmanaged(u32, S) = undefined;
+        \\const map: std.array_hash_map.Auto(u32, S) = undefined;
         \\const s = map.get(0);
         \\const foo = s.?.<cursor>
     , &.{
@@ -476,7 +476,7 @@ test "std.ArrayHashMap" {
     try testCompletion(
         \\const std = @import("std");
         \\const S = struct { alpha: u32 };
-        \\const map: std.AutoArrayHashMapUnmanaged(u32, S) = undefined;
+        \\const map: std.array_hash_map.Auto(u32, S) = undefined;
         \\const gop = try map.getOrPut(undefined, 0);
         \\const foo = gop.value_ptr.<cursor>
     , &.{
@@ -4760,9 +4760,9 @@ fn testCompletionWithOptions(
     ctx.server.client_capabilities.supports_completion_deprecated_old = true;
     ctx.server.client_capabilities.supports_completion_deprecated_tag = true;
 
-    ctx.server.config_manager.config.enable_argument_placeholders = options.enable_argument_placeholders;
-    ctx.server.config_manager.config.enable_snippets = options.enable_snippets;
-    ctx.server.config_manager.config.completion_label_details = options.completion_label_details;
+    ctx.server.settings_manager.settings.enable_argument_placeholders = options.enable_argument_placeholders;
+    ctx.server.settings_manager.settings.enable_snippets = options.enable_snippets;
+    ctx.server.settings_manager.settings.completion_label_details = options.completion_label_details;
 
     const test_uri = try ctx.addDocument(.{ .source = text });
 
@@ -4943,8 +4943,8 @@ fn testCompletionWithOptions(
     }
 }
 
-fn extractCompletionLabels(items: anytype) error{ DuplicateCompletionLabel, OutOfMemory }!std.StringArrayHashMapUnmanaged(void) {
-    var set: std.StringArrayHashMapUnmanaged(void) = .empty;
+fn extractCompletionLabels(items: anytype) error{ DuplicateCompletionLabel, OutOfMemory }!std.array_hash_map.String(void) {
+    var set: std.array_hash_map.String(void) = .empty;
     errdefer set.deinit(allocator);
     try set.ensureTotalCapacity(allocator, items.len);
     for (items) |item| {
@@ -4963,8 +4963,8 @@ fn extractCompletionLabels(items: anytype) error{ DuplicateCompletionLabel, OutO
     return set;
 }
 
-fn set_intersection(a: std.StringArrayHashMapUnmanaged(void), b: std.StringArrayHashMapUnmanaged(void)) error{OutOfMemory}!std.StringArrayHashMapUnmanaged(void) {
-    var result: std.StringArrayHashMapUnmanaged(void) = .empty;
+fn set_intersection(a: std.array_hash_map.String(void), b: std.array_hash_map.String(void)) error{OutOfMemory}!std.array_hash_map.String(void) {
+    var result: std.array_hash_map.String(void) = .empty;
     errdefer result.deinit(allocator);
     for (a.keys()) |key| {
         if (b.contains(key)) try result.putNoClobber(allocator, key, {});
@@ -4972,8 +4972,8 @@ fn set_intersection(a: std.StringArrayHashMapUnmanaged(void), b: std.StringArray
     return result;
 }
 
-fn set_difference(a: std.StringArrayHashMapUnmanaged(void), b: std.StringArrayHashMapUnmanaged(void)) error{OutOfMemory}!std.StringArrayHashMapUnmanaged(void) {
-    var result: std.StringArrayHashMapUnmanaged(void) = .empty;
+fn set_difference(a: std.array_hash_map.String(void), b: std.array_hash_map.String(void)) error{OutOfMemory}!std.array_hash_map.String(void) {
+    var result: std.array_hash_map.String(void) = .empty;
     errdefer result.deinit(allocator);
     for (a.keys()) |key| {
         if (!b.contains(key)) try result.putNoClobber(allocator, key, {});
@@ -4981,7 +4981,7 @@ fn set_difference(a: std.StringArrayHashMapUnmanaged(void), b: std.StringArrayHa
     return result;
 }
 
-fn printLabels(output: *std.ArrayList(u8), labels: std.StringArrayHashMapUnmanaged(void), name: []const u8) error{OutOfMemory}!void {
+fn printLabels(output: *std.ArrayList(u8), labels: std.array_hash_map.String(void), name: []const u8) error{OutOfMemory}!void {
     if (labels.count() != 0) {
         try output.print(allocator, "{s}:\n", .{name});
         for (labels.keys()) |label| {
@@ -5023,8 +5023,8 @@ fn testCompletionTextEdit(
     ctx.server.client_capabilities.supports_snippets = true;
     ctx.server.client_capabilities.supports_completion_insert_replace_support = true;
 
-    ctx.server.config_manager.config.enable_argument_placeholders = options.enable_argument_placeholders;
-    ctx.server.config_manager.config.enable_snippets = options.enable_snippets;
+    ctx.server.settings_manager.settings.enable_argument_placeholders = options.enable_argument_placeholders;
+    ctx.server.settings_manager.settings.enable_snippets = options.enable_snippets;
 
     const test_uri = try ctx.addDocument(.{ .source = text });
 

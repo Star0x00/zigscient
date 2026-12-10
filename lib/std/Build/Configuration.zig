@@ -521,6 +521,7 @@ pub const Step = extern struct {
     deps: Deps.Index,
     max_rss: MaxRss,
     extended: Storage.Extended(Flags, union(Tag) {
+        archive: Archive,
         check_file: CheckFile,
         compile: Compile,
         config_header: ConfigHeader,
@@ -534,7 +535,6 @@ pub const Step = extern struct {
         options: Options,
         run: Run,
         top_level: TopLevel,
-        translate_c: TranslateC,
         update_source_files: UpdateSourceFiles,
         write_file: WriteFile,
     }),
@@ -572,6 +572,7 @@ pub const Step = extern struct {
     };
 
     pub const Tag = enum(u5) {
+        archive,
         check_file,
         compile,
         config_header,
@@ -585,7 +586,6 @@ pub const Step = extern struct {
         options,
         run,
         top_level,
-        translate_c,
         update_source_files,
         write_file,
     };
@@ -597,6 +597,62 @@ pub const Step = extern struct {
         pub const Flags = bitpack struct(u32) {
             tag: Tag = .top_level,
             _: u27 = 0,
+        };
+    };
+
+    pub const Archive = struct {
+        flags: @This().Flags,
+        generated_file: GeneratedFileIndex,
+        sub_path: String,
+        entries: Storage.LengthPrefixedList(Entry.Index),
+
+        pub const Flags = bitpack struct(u32) {
+            tag: Tag = .archive,
+            format: Format,
+            sort: bool,
+            _: u23 = 0,
+        };
+
+        pub const Format = enum(u3) {
+            /// Uncompressed tarball.
+            tar,
+            /// Tarball with gzip compression.
+            tar_gz,
+            /// Reserved, not yet implemented
+            tar_xz,
+            /// Reserved, not yet implemented
+            tar_zstd,
+            /// Reserved, not yet implemented
+            zip,
+        };
+
+        pub const Entry = struct {
+            flags: Entry.Flags,
+            /// If `dir` and `lazy_path` provided, this is the prefix prepended to each dir entry.
+            /// Otherwise, this is the entry name.
+            path: Storage.FlagOptional(.flags, .path, String),
+            lazy_path: Storage.FlagOptional(.flags, .lazy_path, LazyPath.Index),
+            /// * `link`: this is the link name
+            bytes: Storage.FlagOptional(.flags, .bytes, Bytes),
+            mtime: Storage.FlagOptional(.flags, .mtime, u64),
+
+            pub const Index = IndexType(@This());
+
+            pub const Flags = bitpack struct(u32) {
+                tag: Entry.Tag,
+                path: bool,
+                lazy_path: bool,
+                bytes: bool,
+                mtime: bool,
+                detect_executables: bool,
+                _: u25 = 0,
+            };
+
+            pub const Tag = enum(u2) {
+                file,
+                dir,
+                link,
+            };
         };
     };
 
@@ -780,7 +836,6 @@ pub const Step = extern struct {
         version_script: Storage.FlagOptional(.flags4, .version_script, LazyPath.Index),
         zig_lib_dir: Storage.FlagOptional(.flags3, .zig_lib_dir, LazyPath.Index),
         libc_file: Storage.FlagOptional(.flags4, .libc_file, LazyPath.Index),
-        win32_manifest: Storage.FlagOptional(.flags3, .win32_manifest, LazyPath.Index),
         win32_module_definition: Storage.FlagOptional(.flags3, .win32_module_definition, LazyPath.Index),
         entitlements: Storage.FlagOptional(.flags4, .entitlements, LazyPath.Index),
         version: Storage.FlagOptional(.flags3, .version, String), // semantic version string
@@ -1057,17 +1112,15 @@ pub const Step = extern struct {
             global_base: bool,
             test_runner: TestRunner.Tag,
             wasi_exec_model: WasiExecModel,
-            win32_manifest: bool,
             win32_module_definition: bool,
             zig_lib_dir: bool,
-            rc_includes: std.zig.RcIncludes,
             image_base: bool,
             build_id: BuildId,
             entry: Entry,
             lto: Lto,
             subsystem: Subsystem,
             legalize_all: bool,
-            _: u1 = 0,
+            _: u4 = 0,
         };
 
         pub const Flags4 = bitpack struct(u32) {
@@ -1454,26 +1507,6 @@ pub const Step = extern struct {
             directories: bool,
             untracked_paths: bool,
             _: u24 = 0,
-        };
-    };
-
-    pub const TranslateC = struct {
-        flags: @This().Flags,
-        src_path: LazyPath.Index,
-        output_file: GeneratedFileIndex,
-        include_dirs: Storage.UnionList(.flags, .include_dirs, Module.IncludeDir),
-        system_libs: Storage.FlagLengthPrefixedList(.flags, .system_libs, SystemLib.Index),
-        cc_argv: Storage.FlagLengthPrefixedList(.flags, .cc_argv, String),
-        target: ResolvedTarget.OptionalIndex,
-
-        pub const Flags = bitpack struct(u32) {
-            tag: Tag = .translate_c,
-            include_dirs: bool,
-            system_libs: bool,
-            cc_argv: bool,
-            link_libc: bool,
-            optimize: Module.Optimize,
-            _: u20 = 0,
         };
     };
 
@@ -1867,7 +1900,6 @@ pub const Module = struct {
         assembly_file: LazyPath.Index,
         c_source_file: CSourceFile.Index,
         c_source_files: CSourceFiles.Index,
-        win32_resource_file: RcSourceFile.Index,
     };
 
     pub const Framework = extern struct {
@@ -2161,21 +2193,6 @@ pub const CSourceFile = struct {
         /// C compiler CLI flags.
         args_len: u29,
         lang: OptionalCSourceLanguage,
-    };
-};
-
-pub const RcSourceFile = struct {
-    flags: Flags,
-    file: LazyPath.Index,
-    args: Storage.FlagList(.flags, .args_len, String),
-    include_paths: Storage.FlagLengthPrefixedList(.flags, .include_paths, LazyPath.Index),
-
-    pub const Index = IndexType(@This());
-
-    pub const Flags = bitpack struct(u32) {
-        /// C compiler CLI flags.
-        args_len: u31,
-        include_paths: bool,
     };
 };
 

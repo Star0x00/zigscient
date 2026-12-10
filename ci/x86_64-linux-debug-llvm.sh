@@ -10,9 +10,9 @@ MCPU="baseline"
 CACHE_BASENAME="zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 PREFIX="$HOME/deps/$CACHE_BASENAME"
 ZIG="$PREFIX/bin/zig"
-SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-7af934d"
+SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-239ac44"
 
-export PATH="$HOME/deps/wasmtime-v50.0.0-x86_64-linux:$HOME/deps/qemu-linux-x86_64-11.1.1.1/bin:$HOME/local/bin:$PATH"
+export PATH="$HOME/deps/wasmtime-v50.0.0-x86_64-linux:$HOME/deps/qemu-linux-x86_64-11.1.4/bin:$HOME/local/bin:$PATH"
 
 # Override the cache directories because they won't actually help other CI runs
 # which will be testing alternate versions of zig, and ultimately would just
@@ -77,7 +77,7 @@ stage3-debug/bin/zig build install test docs \
   -Denable-superhtml \
   -Dspirv-test-executor="$SPIRV_TEST_EXECUTOR_OUT/bin/zig-spirv-test-executor" \
   -Dspirv-test-driver=lavapipe \
-  -Dlldb="$HOME/deps/lldb-zig/Debug-ebe4dd859f/bin/lldb" \
+  -Dlldb="$HOME/deps/lldb-zig/Debug-81a3850331/bin/lldb" \
   -Dlibc-test-path="$HOME/deps/libc-test-b95fe84"
 
 stage4-debug/bin/zig test ../test/behavior.zig

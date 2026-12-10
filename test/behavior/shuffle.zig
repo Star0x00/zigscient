@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
 const expect = std.testing.expect;
-const expectEqual = std.testing.expectEqual;
 
 test "@shuffle int" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
@@ -121,10 +120,10 @@ fn testShuffle(
     for (mask, x_elems) |m, x_elem| {
         if (m >= 0) {
             // Element from A
-            try expectEqual(x_elem, a_elems[@intCast(m)]);
+            try expect(x_elem == a_elems[@intCast(m)]);
         } else {
             // Element from B
-            try expectEqual(x_elem, b_elems[@intCast(~m)]);
+            try expect(x_elem == b_elems[@intCast(~m)]);
         }
     }
 }
@@ -167,6 +166,66 @@ test "@shuffle bool 2" {
             const mask = [4]i32{ 0, ~@as(i32, 1), 1, 2 };
             const res = @shuffle(bool, x, v, mask);
             try expect(mem.eql(bool, &@as([4]bool, res), &[4]bool{ false, false, true, false }));
+        }
+    };
+    try S.doTheTest();
+    try comptime S.doTheTest();
+}
+
+test "@shuffle f80" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        fn doTheTest() !void {
+            var x: @Vector(4, f80) = .{ 1, 2, 3, 4 };
+            _ = &x;
+            var v: @Vector(2, f80) = .{ 5, 6 };
+            _ = &v;
+            const c: @Vector(2, f80) = .{ 7, 8 };
+
+            const res1 = @shuffle(f80, x, c, [3]i32{ 2, ~@as(i32, 1), undefined });
+            try expect(res1[0] == 3);
+            try expect(res1[1] == 8);
+
+            const res2 = @shuffle(f80, x, v, [5]i32{ 3, ~@as(i32, 0), undefined, 3, ~@as(i32, 1) });
+            try expect(res2[0] == 4);
+            try expect(res2[1] == 5);
+            try expect(res2[3] == 4);
+            try expect(res2[4] == 6);
+        }
+    };
+    try S.doTheTest();
+    try comptime S.doTheTest();
+}
+
+test "@shuffle f128" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        fn doTheTest() !void {
+            var x: @Vector(4, f128) = .{ 1, 2, 3, 4 };
+            _ = &x;
+            var v: @Vector(2, f128) = .{ 5, 6 };
+            _ = &v;
+            const c: @Vector(2, f128) = .{ 7, 8 };
+
+            const res1 = @shuffle(f128, x, c, [3]i32{ 2, ~@as(i32, 1), undefined });
+            try expect(res1[0] == 3);
+            try expect(res1[1] == 8);
+
+            const res2 = @shuffle(f128, x, v, [5]i32{ 3, ~@as(i32, 0), undefined, 3, ~@as(i32, 1) });
+            try expect(res2[0] == 4);
+            try expect(res2[1] == 5);
+            try expect(res2[3] == 4);
+            try expect(res2[4] == 6);
         }
     };
     try S.doTheTest();

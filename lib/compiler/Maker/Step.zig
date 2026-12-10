@@ -18,6 +18,7 @@ const assert = std.debug.assert;
 const WebServer = @import("WebServer.zig");
 const Maker = @import("../Maker.zig");
 
+pub const Archive = @import("Step/Archive.zig");
 pub const CheckFile = @import("Step/CheckFile.zig");
 pub const Compile = @import("Step/Compile.zig");
 pub const ConfigHeader = @import("Step/ConfigHeader.zig");
@@ -29,7 +30,6 @@ pub const InstallFile = @import("Step/InstallFile.zig");
 pub const ObjCopy = @import("Step/ObjCopy.zig");
 pub const Options = @import("Step/Options.zig");
 pub const Run = @import("Step/Run.zig");
-pub const TranslateC = @import("Step/TranslateC.zig");
 pub const UpdateSourceFiles = @import("Step/UpdateSourceFiles.zig");
 pub const WriteFile = @import("Step/WriteFile.zig");
 
@@ -91,6 +91,7 @@ const ResultCacheStatus = union(enum) {
 };
 
 pub const Extended = union(enum) {
+    archive: Archive,
     check_file: CheckFile,
     compile: Compile,
     config_header: ConfigHeader,
@@ -104,12 +105,12 @@ pub const Extended = union(enum) {
     options: Options,
     run: Run,
     top_level: TopLevel,
-    translate_c: TranslateC,
     update_source_files: UpdateSourceFiles,
     write_file: WriteFile,
 
     pub fn init(tag: Configuration.Step.Tag) Extended {
         return switch (tag) {
+            .archive => .{ .archive = .{} },
             .check_file => .{ .check_file = .{} },
             .compile => .{ .compile = .{} },
             .config_header => .{ .config_header = .{} },
@@ -123,7 +124,6 @@ pub const Extended = union(enum) {
             .options => .{ .options = .{} },
             .run => .{ .run = .{} },
             .top_level => .{ .top_level = .{} },
-            .translate_c => .{ .translate_c = .{} },
             .update_source_files => .{ .update_source_files = .{} },
             .write_file => .{ .write_file = .{} },
         };
@@ -192,7 +192,7 @@ pub const Inputs = struct {
     table: Table,
 
     pub const init: Inputs = .{
-        .table = .{},
+        .table = .empty,
     };
 
     pub const Table = std.array_hash_map.Custom(Path, Files, Path.TableAdapter, false);
@@ -330,6 +330,7 @@ pub fn deinit(step: *Step, gpa: Allocator, io: Io) void {
     step.clearErrorBundle(gpa);
     step.inputs.deinit(gpa);
     switch (step.extended) {
+        .archive,
         .check_file,
         .config_header,
         .fail,
@@ -340,7 +341,6 @@ pub fn deinit(step: *Step, gpa: Allocator, io: Io) void {
         .obj_copy,
         .options,
         .top_level,
-        .translate_c,
         .update_source_files,
         .write_file,
         => {},
@@ -657,7 +657,6 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
                 else => unreachable,
                 .compile => |*compile| compile.config =
                     body_r.takeStruct(std.zig.Server.Message.Config, .little) catch unreachable,
-                .translate_c => {},
             },
             .error_bundle => {
                 s.result_error_bundle = try std.zig.Server.allocErrorBundle(gpa, body);

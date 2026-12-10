@@ -11539,20 +11539,90 @@ pub const imaxdiv_t = extern struct {
     rem: intmax_t,
 };
 
-pub const intmax_t = i64;
-pub const uintmax_t = u64;
+const intmax_long = switch (builtin.target.os.tag) {
+    .openbsd => false,
+
+    else => switch (builtin.target.cpu.arch) {
+        .nvptx64,
+        .spirv64,
+        .wasm64,
+        => false,
+
+        else => @sizeOf(c_long) == 8,
+    },
+};
+
+pub const intmax_t = if (intmax_long) c_long else c_longlong;
+pub const uintmax_t = if (intmax_long) c_ulong else c_ulonglong;
 
 pub const wint_t = switch (builtin.target.os.tag) {
-    .windows => u16,
-    else => i32,
+    .fuchsia,
+    .haiku,
+    .hurd,
+    .linux,
+    .serenity,
+    => c_uint,
+
+    .freebsd,
+    .netbsd,
+    .openbsd,
+    => c_int,
+
+    .windows,
+    .uefi,
+    => c_ushort,
+
+    else => switch (builtin.target.cpu.arch) {
+        .csky,
+        .loongarch32,
+        .loongarch64,
+        .msp430,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .ve,
+        .xcore,
+        .xtensa,
+        .xtensaeb,
+        => c_uint,
+
+        else => c_int,
+    },
 };
 
 pub const wchar_t = switch (builtin.target.os.tag) {
-    .windows => u16,
-    else => if ((builtin.target.cpu.arch.isArm() or builtin.target.cpu.arch.isAarch64()) and !builtin.target.os.tag.isDarwin())
-        u32
-    else
-        i32,
+    .netbsd,
+    .openbsd,
+
+    .driverkit,
+    .ios,
+    .maccatalyst,
+    .macos,
+    .tvos,
+    .visionos,
+    .watchos,
+    => c_int,
+
+    .windows,
+    .uefi,
+    .ps4,
+    .ps5,
+    => c_ushort,
+
+    else => switch (builtin.target.cpu.arch) {
+        .aarch64,
+        .aarch64be,
+        .arm,
+        .armeb,
+        .or1k,
+        .thumb,
+        .thumbeb,
+        .ve,
+        => c_uint,
+
+        else => c_int,
+    },
 };
 
 pub extern "c" fn pthread_getthreadid_np() c_int;
@@ -11591,16 +11661,19 @@ pub const swab = switch (builtin.abi) {
 
 pub extern "c" fn strlen(s: [*:0]const c_char) usize;
 pub extern "c" fn strcpy(noalias dest: [*]c_char, noalias dest: [*:0]const c_char) [*:0]c_char;
-pub extern "c" fn strncmp(a: [*:0]const c_char, b: [*:0]const c_char, max: usize) c_int;
+pub extern "c" fn strcspn(p: [*:0]const c_char, values: [*:0]const c_char) usize;
+pub extern "c" fn strncmp(a: [*]const c_char, b: [*]const c_char, max: usize) c_int;
+pub extern "c" fn wcsncmp(a: [*]const wchar_t, b: [*]const wchar_t, max: usize) c_int;
 pub extern "c" fn strcasecmp(a: [*:0]const c_char, b: [*:0]const c_char) c_int;
-pub extern "c" fn strncasecmp(a: [*:0]const c_char, b: [*:0]const c_char, max: usize) c_int;
+pub extern "c" fn strncasecmp(a: [*]const c_char, b: [*]const c_char, max: usize) c_int;
 pub const strdup = switch (builtin.abi) {
     .msvc => private._strdup,
     else => private.strdup,
 };
-pub extern "c" fn strnlen(s: [*:0]const c_char, n: usize) callconv(.c) usize;
-pub extern "c" fn strndup(s: [*:0]const c_char, n: usize) ?[*:0]c_char;
+pub extern "c" fn strnlen(s: [*]const c_char, n: usize) callconv(.c) usize;
+pub extern "c" fn strndup(s: [*]const c_char, n: usize) ?[*:0]c_char;
 pub extern "c" fn wcsnlen(s: [*:0]const wchar_t, n: usize) callconv(.c) usize;
+pub extern "c" fn wcscspn(p: [*:0]const wchar_t, values: [*:0]const wchar_t) callconv(.c) usize;
 pub const wcsdup = switch (builtin.abi) {
     .msvc => private._wcsdup,
     else => private.wcsdup,
@@ -11644,6 +11717,11 @@ pub extern "c" fn ldiv(a: c_long, b: c_long) ldiv_t;
 pub extern "c" fn lldiv(a: c_longlong, b: c_longlong) lldiv_t;
 
 pub extern "c" fn wcslen(s: [*:0]const wchar_t) usize;
+
+pub const EOF = -1;
+
+pub extern "c" fn tolower(c: c_int) c_int;
+pub extern "c" fn toupper(c: c_int) c_int;
 
 pub extern "c" fn atoi(str: [*:0]const c_char) c_int;
 pub extern "c" fn atol(str: [*:0]const c_char) c_long;

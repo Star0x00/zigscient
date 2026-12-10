@@ -722,11 +722,12 @@ pub fn orderZ(comptime T: type, lhs: [*:0]const T, rhs: [*:0]const T) math.Order
     return boundedOrderZ(T, lhs, rhs, std.math.maxInt(usize));
 }
 
-/// Compares two many-item pointers with NUL-termination lexicographically until some specified bound.
-pub fn boundedOrderZ(comptime T: type, lhs: [*:0]const T, rhs: [*:0]const T, bound: usize) math.Order {
+/// Compares two many-item pointers in lexicographical order until some specified bound or
+/// a zero element is encountered in either sequence.
+pub fn boundedOrderZ(comptime T: type, lhs: [*]const T, rhs: [*]const T, bound: usize) math.Order {
     if (lhs == rhs) return .eq;
     var i: usize = 0;
-    while (lhs[i] == rhs[i] and lhs[i] != 0 and i < bound) : (i += 1) {}
+    while (i < bound and lhs[i] == rhs[i] and lhs[i] != 0) : (i += 1) {}
     return if (i < bound) math.order(lhs[i], rhs[i]) else .eq;
 }
 
@@ -751,6 +752,20 @@ test orderZ {
 
     const s: [*:0]const u8 = "abc";
     try testing.expect(orderZ(u8, s, s) == .eq);
+}
+
+test "boundedOrderZ compares inputs without NUL-termination, does not read past bound" {
+    var a: [4]u8 = undefined;
+    a[0] = 'a';
+    var b: [4]u8 = undefined;
+    b[0] = 'a';
+
+    std.valgrind.memcheck.makeMemNoAccess(a[1..]);
+    defer std.valgrind.memcheck.makeMemUndefined(a[1..]);
+    std.valgrind.memcheck.makeMemNoAccess(b[1..]);
+    defer std.valgrind.memcheck.makeMemUndefined(b[1..]);
+
+    try testing.expectEqual(.eq, boundedOrderZ(u8, &a, &b, 1));
 }
 
 /// Returns true if lhs < rhs, false otherwise
@@ -1196,9 +1211,9 @@ pub const indexOfSentinel = findSentinel;
 ///
 /// https://codeberg.org/ziglang/zig/issues/31630
 pub fn findSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T) usize {
-    var i: usize = 0;
-    while (p[i] != sentinel) : (i += 1) {}
-    return i;
+    var r = p;
+    while (r[0] != sentinel) : (r += 1) {}
+    return r - p;
 }
 
 /// Returns the index of a particular value in a sentinel-terminated pointer, or the index of the
@@ -1219,6 +1234,108 @@ test findScalarSentinel {
     try testing.expectEqual(3, findScalarSentinel(u8, 0, "foo bar", ' '));
     try testing.expectEqual(7, findScalarSentinel(u8, 0, "foo bar", 'x'));
     try testing.expectEqual(7, findScalarSentinel(u8, 0, "foo bar", 0));
+}
+
+/// Returns the index of the first found value not equal to a particular value in a
+/// sentinel-terminated pointer, or the index of the sentinel, if no different value is found.
+///
+/// To distinguish between these two scenarios, make an equality check to the sentinel at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findDifferentSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, value: T) usize {
+    if (value == sentinel) return 0;
+    var i: usize = 0;
+    while (p[i] == value) : (i += 1) {}
+    return i;
+}
+
+test findDifferentSentinel {
+    try testing.expectEqual(0, findDifferentSentinel(u8, 0, "foo bar", 0));
+    try testing.expectEqual(6, findDifferentSentinel(u8, 0, "aaaaaabaaaaaa", 'a'));
+    try testing.expectEqual(13, findDifferentSentinel(u8, 0, "aaaaaaaaaaaaa", 'a'));
+    try testing.expectEqual(1, findDifferentSentinel(u8, 0, "baaaaaaa", 'b'));
+}
+
+/// Returns the index of any value in the provided list in a sentinel-terminated pointer, or the index of the
+/// sentinel, if no value is found.
+///
+/// To distinguish between these two scenarios, make an equality check to the sentinel at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findAnySentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    if (values[0] == sentinel or values[1] == sentinel) return findScalarSentinel(T, sentinel, p, values[0]);
+    if (@bitSizeOf(T) > 12) return findAnySentinelLinear(T, sentinel, p, values);
+
+    const Int = @Int(.unsigned, @bitSizeOf(T));
+    const Lookup = std.bit_set.Static(1 << @bitSizeOf(T));
+
+    const lut: Lookup = blk: {
+        var lut: Lookup = .empty;
+        var i: usize = 0;
+        while (values[i] != sentinel) : (i += 1) lut.set(@as(Int, @bitCast(values[i])));
+        break :blk lut;
+    };
+
+    var i: usize = 0;
+    while (p[i] != sentinel and !lut.isSet(@as(Int, @bitCast(p[i])))) : (i += 1) {}
+    return i;
+}
+
+pub fn findAnySentinelLinear(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    var i: usize = 0;
+    while (p[i] != sentinel and values[findScalarSentinel(T, sentinel, values, p[i])] == sentinel) : (i += 1) {}
+    return i;
+}
+
+test findAnySentinel {
+    try testing.expectEqual(5, findAnySentinel(u8, 0, "foo bar", "a"));
+    try testing.expectEqual(1, findAnySentinel(u8, 0, "foo bar", "oa"));
+    try testing.expectEqual(0, findAnySentinel(u8, 0, "foo bar", "fb"));
+    try testing.expectEqual(4, findAnySentinel(u8, 0, "foo bar", "bar"));
+    try testing.expectEqual(7, findAnySentinel(u8, 0, "foo bar", "\xFD\xFE\xFF"));
+}
+
+/// Returns the index the first found value not in the provided list in a
+/// sentinel-terminated pointer, or the index of the sentinel, if no value is found.
+///
+/// To distinguish between these two scenarios, make an equality check to the sentinel at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findNoneSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    if (values[0] == sentinel or values[1] == sentinel) return findDifferentSentinel(T, sentinel, p, values[0]);
+    if (@bitSizeOf(T) > 12) return findNoneSentinelLinear(T, sentinel, p, values);
+
+    const Int = @Int(.unsigned, @bitSizeOf(T));
+    const Lookup = std.bit_set.Static(1 << @bitSizeOf(T));
+
+    const lut: Lookup = blk: {
+        var lut: Lookup = .empty;
+        var i: usize = 0;
+        while (values[i] != sentinel) : (i += 1) lut.set(@as(Int, @bitCast(values[i])));
+        break :blk lut;
+    };
+
+    var i: usize = 0;
+    while (p[i] != sentinel and lut.isSet(@as(Int, @bitCast(p[i])))) : (i += 1) {}
+    return i;
+}
+
+pub fn findNoneSentinelLinear(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    var i: usize = 0;
+    while (p[i] != sentinel and values[findScalarSentinel(T, sentinel, values, p[i])] != sentinel) : (i += 1) {}
+    return i;
+}
+
+test findNoneSentinel {
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "a"));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "oa"));
+    try testing.expectEqual(1, findNoneSentinel(u8, 0, "foo bar", "fb"));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "bar"));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", ""));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "\xFD\xFE\xFF"));
 }
 
 test "findSentinel vector paths" {
@@ -1320,6 +1437,11 @@ pub fn findScalarLast(comptime T: type, slice: []const T, value: T) ?usize {
         if (slice[i] == value) return i;
     }
     return null;
+}
+
+test findScalarLast {
+    try testing.expectEqual(15, findScalarLast(u8, "catch me if you can", ' '));
+    try testing.expectEqual(null, findScalarLast(u8, "catch me if you can", 'x'));
 }
 
 /// Deprecated in favor of `findScalarPos`.
@@ -1529,8 +1651,9 @@ pub const indexOfPosLinear = findPosLinear;
 
 /// Consider using `findPos` instead of this, which will automatically use a
 /// more sophisticated algorithm on larger inputs.
+/// Asserts that start_index is in range
 pub fn findPosLinear(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize {
-    if (needle.len > haystack.len) return null;
+    if (needle.len > haystack.len - start_index) return null;
     var i: usize = start_index;
     const end = haystack.len - needle.len;
     while (i <= end) : (i += 1) {
@@ -1622,8 +1745,9 @@ pub fn findLast(comptime T: type, haystack: []const T, needle: []const T) ?usize
 pub const indexOfPos = findPos;
 
 /// Uses Boyer-Moore-Horspool algorithm on large inputs; `findPosLinear` on small inputs.
+/// Asserts that start_index is in range
 pub fn findPos(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize {
-    if (needle.len > haystack.len) return null;
+    if (needle.len > haystack.len - start_index) return null;
     if (needle.len < 2) {
         if (needle.len == 0) return start_index;
         // findScalarPos is significantly faster than findPosLinear
@@ -1648,6 +1772,16 @@ pub fn findPos(comptime T: type, haystack: []const T, start_index: usize, needle
     }
 
     return null;
+}
+
+test findPos {
+    try testing.expectEqual(4, findPos(u8, "one two three", 0, "two").?);
+    try testing.expectEqual(4, findPos(u8, "one two three", 3, "two").?);
+    try testing.expectEqual(4, findPos(u8, "one two three", 4, "two").?);
+    try testing.expectEqual(null, findPos(u8, "one two three", 5, "two"));
+    try testing.expectEqual(0, findPos(u8, "one two three", 0, "").?);
+    try testing.expectEqual(1, findPos(u8, "one two three", 1, "").?);
+    try testing.expectEqual(13, findPos(u8, "one two three", 13, "").?);
 }
 
 test find {

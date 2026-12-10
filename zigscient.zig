@@ -26,17 +26,17 @@ pub fn configure(
         break :blk test_options.createModule();
     };
 
-    const settings_util_exe = b.addExecutable(.{
-        .name = "zigscient_settings_util",
+    const settings_generate_exe = b.addExecutable(.{
+        .name = "zigscient_settings_generate",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/zigscient/Settings_util.zig"),
+            .root_source_file = b.path("src/zigscient/settings/generate.zig"),
             .target = b.graph.host,
             .single_threaded = true,
         }),
     });
 
     const version_data_module = blk: {
-        const gen_version_data_cmd = b.addRunArtifact(settings_util_exe);
+        const gen_version_data_cmd = b.addRunArtifact(settings_generate_exe);
         gen_version_data_cmd.addArgs(&.{ "--langref-version", bzz.langref_version });
 
         gen_version_data_cmd.addArg("--langref-path");
@@ -51,16 +51,16 @@ pub fn configure(
     { // zig build gen
         const gen_step = b.step("gen", "Regenerate settings files");
 
-        const gen_cmd = b.addRunArtifact(settings_util_exe);
+        const gen_cmd = b.addRunArtifact(settings_generate_exe);
         // if (b.args) |args| {
         //     gen_cmd.addArgs(args);
         //     gen_step.dependOn(&gen_cmd.step);
         // } else {
         const update_source = b.addUpdateSourceFiles();
         gen_cmd.addArg("--generate-config");
-        update_source.addCopyFileToSource(gen_cmd.addOutputFileArg("Settings.zig"), "src/zigscient/Settings.zig");
+        update_source.addCopyFileToSource(gen_cmd.addOutputFileArg("Default.zig"), "src/zigscient/settings/Default.zig");
         gen_cmd.addArg("--generate-schema");
-        update_source.addCopyFileToSource(gen_cmd.addOutputFileArg("settings.schema.json"), "src/zigscient/settings.schema.json");
+        update_source.addCopyFileToSource(gen_cmd.addOutputFileArg("settings.schema.json"), "src/zigscient/settings/settings.schema.json");
         gen_step.dependOn(&update_source.step);
         // }
     }
@@ -118,14 +118,14 @@ pub fn configure(
     //     src_tests.setExecCmd(args);
     // }
 
-    blk: { // zig build test, zig build test-build-runner, zig build test-analysis
+    blk: { // zig build test, zig build test-build-system-support, zig build test-analysis
         const test_step = b.step("test", "Run all the LSP Server tests");
-        const test_build_runner_step = b.step("test-build-runner", "Run all the build runner tests");
+        const test_build_system_support_step = b.step("test-build-system-support", "Run all the build system support tests");
         const test_analysis_step = b.step("test-analysis", "Run all the analysis tests");
 
         // Create run steps
-        // @import("src/zigscient/test/add_build_runner_cases.zig").addCases(b, test_build_runner_step, test_filters);
-        @import("src/zigscient/test/add_analysis_cases.zig").addCases(b, target, optimize, test_analysis_step, test_filters);
+        // @import("src/zigscient/test/harness/add_build_system_support_cases.zig").addCases(b, test_build_system_support_step, test_filters);
+        @import("src/zigscient/test/harness/add_analysis_cases.zig").addCases(b, target, optimize, test_analysis_step, test_filters);
 
         const run_tests = b.addRunArtifact(tests);
         const run_src_tests = b.addRunArtifact(src_tests);
@@ -137,7 +137,7 @@ pub fn configure(
         test_step.dependOn(&run_tests.step);
         test_step.dependOn(&run_src_tests.step);
         test_step.dependOn(test_analysis_step);
-        if (target.query.eql(b.graph.host.query)) test_step.dependOn(test_build_runner_step);
+        if (target.query.eql(b.graph.host.query)) test_step.dependOn(test_build_system_support_step);
 
         const coverage = b.option(bool, "coverage", "Generate a coverage report with kcov") orelse false;
         if (!coverage) break :blk;
@@ -146,7 +146,7 @@ pub fn configure(
         var run_test_steps: std.ArrayList(*std.Build.Step.Run) = .empty;
         run_test_steps.append(b.allocator, run_tests) catch @panic("OOM");
         run_test_steps.append(b.allocator, run_src_tests) catch @panic("OOM");
-        for (test_build_runner_step.dependencies.items) |step| {
+        for (test_build_system_support_step.dependencies.items) |step| {
             run_test_steps.append(b.allocator, step.cast(std.Build.Step.Run).?) catch @panic("OOM");
         }
         for (test_analysis_step.dependencies.items) |step| {
@@ -208,7 +208,7 @@ pub fn getVersion(b: *std.Build, opt_version_string: ?[]const u8) !std.SemanticV
     // Ensure git version changes get picked up.
     git: {
         const io = b.graph.io;
-        const git_file = b.root.openFile(io, ".git", .{ .allow_directory = false }) catch |err| switch (err) {
+        const git_file = b.root().openFile(io, ".git", .{ .allow_directory = false }) catch |err| switch (err) {
             error.IsDir => {
                 b.dependOnFileMetadata(b.path(".git/logs/HEAD"));
                 break :git;
@@ -361,7 +361,7 @@ fn createLsKitModule(
         ls_kit_module.linkSystemLibrary("advapi32", .{});
     }
 
-    b.modules.put(b.graph.arena, "ls-kit", ls_kit_module) catch @panic("OOM");
+    b.package.modules.put(b.graph.arena, "ls-kit", ls_kit_module) catch @panic("OOM");
 
     return ls_kit_module;
 }
@@ -377,7 +377,7 @@ fn createTracyModule(
 ) *std.Build.Module {
     const enable = false;
     const tracy_module = b.createModule(.{
-        .root_source_file = b.path("src/zigscient/tracy.zig"),
+        .root_source_file = b.path("src/zigscient/util/tracy.zig"),
         .target = options.target,
         .optimize = options.optimize,
         .imports = &.{
@@ -455,5 +455,5 @@ pub fn pruneTopLevelSteps(b: *std.Build) void {
         "test-stack-traces",
         "objdump",
         "maker",
-    }) |tls_name| _ = b.top_level_steps.orderedRemove(tls_name);
+    }) |tls_name| _ = b.package.top_level_steps.orderedRemove(tls_name);
 }

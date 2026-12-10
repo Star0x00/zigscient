@@ -1,11 +1,14 @@
 comptime {
-    _ = @import("helper.zig");
+    _ = @import("harness/helper.zig");
 
     _ = @import("utility/ast.zig");
     _ = @import("utility/position_context.zig");
     _ = @import("utility/diff.zig");
 
     _ = @import("lifecycle.zig");
+    _ = @import("loop_semantics.zig");
+    _ = @import("document_store.zig");
+    _ = @import("settings_manager.zig");
 
     // TODO Document Synchronization
 

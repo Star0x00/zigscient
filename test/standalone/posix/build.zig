@@ -27,7 +27,7 @@ const cases = [_]Case{
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run POSIX standalone test cases");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const optimize = b.standardOptimizeOption(.{});
 
@@ -74,7 +74,7 @@ fn run_exe(b: *std.Build, optimize: std.builtin.Optimize, case: *const Case, tar
 
     const run_cmd = b.addRunArtifact(exe);
     if (case.make_tmp_dir) {
-        run_cmd.addDirectoryArg(b.tmpPath());
+        run_cmd.addDirectoryArg2(b.tmpPath(), .{});
     }
 
     if (case.set_env_vars) {

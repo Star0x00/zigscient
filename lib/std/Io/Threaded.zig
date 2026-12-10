@@ -681,7 +681,11 @@ const Future = struct {
     ) Allocator.Error!*Future {
         const max_context_misalignment = context_alignment.toByteUnits() -| @alignOf(Future);
         const worst_case_context_offset = context_alignment.forward(@sizeOf(Future) + max_context_misalignment);
-        const worst_case_result_offset = result_alignment.forward(worst_case_context_offset + context.len);
+
+        const max_result_misalignment = result_alignment.toByteUnits() -| @alignOf(Future);
+        const worst_case_result_offset = result_alignment.forward(worst_case_context_offset + context.len +
+            max_result_misalignment);
+
         const alloc_len = worst_case_result_offset + result_len;
 
         const future: *Future = @ptrCast(@alignCast(try gpa.alignedAlloc(u8, .of(Future), alloc_len)));
@@ -6550,7 +6554,7 @@ pub fn GetFinalPathNameByHandle(
                 };
             }
 
-            const file_path_begin_index = std.mem.findPos(u16, final_path, device_prefix.len, &[_]u16{'\\'}) orelse unreachable;
+            const file_path_begin_index = std.mem.findPos(u16, final_path, device_prefix.len, &[_]u16{'\\'}).?;
             const volume_name_u16 = final_path[0..file_path_begin_index];
             const device_name_u16 = volume_name_u16[device_prefix.len..];
             const file_name_u16 = final_path[file_path_begin_index..];
@@ -10090,6 +10094,7 @@ fn fileReadStreamingPosix(file: File, data: []const []u8) File.ReadStreamingErro
                 .NOBUFS => return syscall.fail(error.SystemResources),
                 .NOMEM => return syscall.fail(error.SystemResources),
                 .NOTCONN => return syscall.fail(error.SocketUnconnected),
+                .CONNREFUSED => return syscall.fail(error.ConnectionRefused),
                 .CONNRESET => return syscall.fail(error.ConnectionResetByPeer),
                 .NOTCAPABLE => return syscall.fail(error.AccessDenied),
                 .INVAL => |err| return syscall.errnoBug(err),
@@ -10124,6 +10129,7 @@ fn fileReadStreamingPosix(file: File, data: []const []u8) File.ReadStreamingErro
             .NOBUFS => return syscall.fail(error.SystemResources),
             .NOMEM => return syscall.fail(error.SystemResources),
             .NOTCONN => return syscall.fail(error.SocketUnconnected),
+            .CONNREFUSED => return syscall.fail(error.ConnectionRefused),
             .CONNRESET => return syscall.fail(error.ConnectionResetByPeer),
             .INVAL => |err| return syscall.errnoBug(err),
             .FAULT => |err| return syscall.errnoBug(err),
@@ -10262,6 +10268,7 @@ fn fileReadPositionalPosix(file: File, data: []const []u8, offset: u64) File.Rea
                     continue;
                 },
                 .NOTCONN => |err| return syscall.errnoBug(err), // not a socket
+                .CONNREFUSED => |err| return syscall.errnoBug(err), // not a socket
                 .CONNRESET => |err| return syscall.errnoBug(err), // not a socket
                 .INVAL => |err| return syscall.errnoBug(err),
                 .FAULT => |err| return syscall.errnoBug(err), // segmentation fault
@@ -10306,6 +10313,7 @@ fn fileReadPositionalPosix(file: File, data: []const []u8, offset: u64) File.Rea
                 .IO => return syscall.fail(error.InputOutput),
                 .ISDIR => return syscall.fail(error.IsDir),
                 .NOTCONN => |err| return syscall.errnoBug(err), // not a socket
+                .CONNREFUSED => |err| return syscall.errnoBug(err), // not a socket
                 .CONNRESET => |err| return syscall.errnoBug(err), // not a socket
                 .INVAL => |err| return syscall.errnoBug(err),
                 .FAULT => |err| return syscall.errnoBug(err),
@@ -12419,7 +12427,7 @@ fn posixConnect(
         .CONNRESET => return syscall.fail(error.ConnectionResetByPeer),
         .HOSTUNREACH => return syscall.fail(error.HostUnreachable),
         .NETUNREACH => return syscall.fail(error.NetworkUnreachable),
-        .TIMEDOUT => return syscall.fail(error.Timeout),
+        .TIMEDOUT => return syscall.fail(error.ConnectionTimedOut),
         .ACCES => return syscall.fail(error.AccessDenied),
         .NETDOWN => return syscall.fail(error.NetworkDown),
         .BADF => |err| return syscall.errnoBug(err), // File descriptor used after closed.
@@ -12610,7 +12618,7 @@ fn netConnectIpWindows(
         .CANCELLED => unreachable,
         .INSUFFICIENT_RESOURCES => return error.SystemResources,
         .CONNECTION_REFUSED => return error.ConnectionRefused,
-        .IO_TIMEOUT => return error.Timeout,
+        .IO_TIMEOUT => return error.ConnectionTimedOut,
         else => |status| return windows.unexpectedStatus(status),
     }
     return .{ .handle = socket_handle, .address = bound_address };
@@ -13087,6 +13095,7 @@ fn netReadPosix(fd: net.Socket.Handle, data: [][]u8, control: []u8) net.Stream.R
                         .NOBUFS => return error.SystemResources,
                         .NOMEM => return error.SystemResources,
                         .NOTCONN => return error.SocketUnconnected,
+                        .CONNREFUSED => return error.ConnectionRefused,
                         .CONNRESET => return error.ConnectionResetByPeer,
                         .TIMEDOUT => return error.ConnectionTimedOut,
                         .NOTCAPABLE => return error.AccessDenied,
@@ -13137,6 +13146,7 @@ fn netReadPosix(fd: net.Socket.Handle, data: [][]u8, control: []u8) net.Stream.R
                     .NOBUFS => return error.SystemResources,
                     .NOMEM => return error.SystemResources,
                     .NOTCONN => return error.SocketUnconnected,
+                    .CONNREFUSED => return error.ConnectionRefused,
                     .CONNRESET => return error.ConnectionResetByPeer,
                     .TIMEDOUT => return error.ConnectionTimedOut,
                     .PIPE => return error.SocketUnconnected,
@@ -13454,6 +13464,7 @@ fn netReceivePosix(
             .NOTCONN => return syscall.fail(error.SocketUnconnected),
             .MSGSIZE => return syscall.fail(error.MessageOversize),
             .PIPE => return syscall.fail(error.SocketUnconnected),
+            .CONNREFUSED => return syscall.fail(error.ConnectionRefused),
             .CONNRESET => return syscall.fail(error.ConnectionResetByPeer),
             .TIMEDOUT => return syscall.fail(error.ConnectionTimedOut),
             .NETDOWN => return syscall.fail(error.NetworkDown),
@@ -13530,7 +13541,7 @@ fn netReceiveOneWindows(
         .CANCELLED => unreachable,
         .INSUFFICIENT_RESOURCES => return error.SystemResources,
         .BUFFER_OVERFLOW => return error.MessageOversize,
-        .PORT_UNREACHABLE => return error.PortUnreachable,
+        .PORT_UNREACHABLE => return error.ConnectionRefused,
         else => |status| return windows.unexpectedStatus(status),
     }
 }
@@ -15927,7 +15938,7 @@ fn childKillPosix(child: *process.Child) !void {
 
     const pid = child.id.?;
 
-    while (true) switch (posix.errno(posix.system.kill(pid, .TERM))) {
+    while (true) switch (posix.errno(posix.system.kill(pid, .KILL))) {
         .SUCCESS => break,
         .INTR => continue,
         .PERM => return error.PermissionDenied,

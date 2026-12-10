@@ -494,7 +494,7 @@ pub const Function = struct {
     /// All the locals, to be emitted at the top of the function.
     locals: std.ArrayList(LocalType) = .empty,
     /// Which locals are available for reuse, based on Type.
-    free_locals_map: LocalsMap = .{},
+    free_locals_map: LocalsMap = .empty,
     /// Locals which will not be freed by Liveness. This is used after a
     /// Function body is lowered in order to make `free_locals_map` have
     /// 100% of the locals within so that it can be used to render the block
@@ -531,7 +531,8 @@ pub const Function = struct {
     }
 
     fn resolveInst(f: *Function, ref: Air.Inst.Ref) !CValue {
-        const gop = try f.value_map.getOrPut(ref);
+        const gpa = f.dg.pt.zcu.gpa;
+        const gop = try f.value_map.getOrPut(gpa, ref);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{ .constant = .fromInterned(ref.toInterned().?) };
         }
@@ -662,7 +663,7 @@ pub const Function = struct {
         f.locals.deinit(gpa);
         deinitFreeLocalsMap(gpa, &f.free_locals_map);
         f.blocks.deinit(gpa);
-        f.value_map.deinit();
+        f.value_map.deinit(gpa);
         f.need_tag_name_funcs.deinit(gpa);
         f.need_never_tail_funcs.deinit(gpa);
         f.need_never_inline_funcs.deinit(gpa);
@@ -2140,7 +2141,12 @@ pub fn genHeader(zcu: *Zcu, w: *Writer) !void {
 
 pub fn genGlobalAsm(zcu: *Zcu, w: *Writer) !void {
     for (zcu.global_assembly.values()) |asm_source| {
-        try w.print("__asm({f});\n", .{fmtStringLiteral(asm_source, null)});
+        try w.writeAll("__asm(");
+        if (zcu.getTarget().cpu.arch.isArm() and asm_source.len != 0) {
+            // GCC on ARM does not use unified syntax by default, but our inline assembly does.
+            try w.writeAll("zig_arm_syntax_unified ");
+        }
+        try w.print("{f});\n", .{fmtStringLiteral(asm_source, null)});
     }
 }
 
@@ -2295,7 +2301,7 @@ pub fn generate(
     defer arena.deinit();
 
     var function: Function = .{
-        .value_map = .init(gpa),
+        .value_map = .empty,
         .air = air.*,
         .liveness = liveness.*.?,
         .func_index = func_index,
@@ -2438,7 +2444,7 @@ pub fn genFunc(f: *Function, fwd_decl_writer: *Writer, header_writer: *Writer) E
         const local = f.locals.items[local_index];
         log.debug("inserting local {d} into free_locals", .{local_index});
         const gop = try free_locals.getOrPut(gpa, local);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.putNoClobber(gpa, local_index, {});
     }
 
@@ -2725,8 +2731,8 @@ fn genBodyResolveState(f: *Function, inst: Air.Inst.Index, leading_deaths: []con
     const gpa = f.dg.gpa;
 
     // Save the original value_map and free_locals_map so that we can restore them after the body.
-    var old_value_map = try f.value_map.clone();
-    defer old_value_map.deinit();
+    var old_value_map = try f.value_map.clone(gpa);
+    defer old_value_map.deinit(gpa);
     var old_free_locals = try cloneFreeLocalsMap(gpa, &f.free_locals_map);
     defer deinitFreeLocalsMap(gpa, &old_free_locals);
 
@@ -2745,7 +2751,7 @@ fn genBodyResolveState(f: *Function, inst: Air.Inst.Index, leading_deaths: []con
         try genBody(f, body);
     }
 
-    f.value_map.deinit();
+    f.value_map.deinit(gpa);
     f.value_map = old_value_map.move();
     deinitFreeLocalsMap(gpa, &f.free_locals_map);
     f.free_locals_map = old_free_locals.move();
@@ -2764,6 +2770,7 @@ fn genBodyResolveState(f: *Function, inst: Air.Inst.Index, leading_deaths: []con
 
 fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
     const zcu = f.dg.pt.zcu;
+    const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const air_tags = f.air.instructions.items(.tag);
     const air_datas = f.air.instructions.items(.data);
@@ -3077,7 +3084,7 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
         if (result_value == .new_local) {
             log.debug("map %{d} to t{d}", .{ inst, result_value.new_local });
         }
-        try f.value_map.putNoClobber(inst.toRef(), switch (result_value) {
+        try f.value_map.putNoClobber(gpa, inst.toRef(), switch (result_value) {
             .none => continue,
             .new_local => |local_index| .{ .local = local_index },
             else => result_value,
@@ -3341,6 +3348,8 @@ fn airArg(f: *Function, inst: Air.Inst.Index) !CValue {
     const result: CValue = .{ .arg = i };
 
     if (f.liveness.isUnused(inst)) {
+        if (f.dg.is_naked_fn) return .none;
+
         const w = &f.code.writer;
         try w.writeByte('(');
         try f.renderType(w, .void);
@@ -4997,6 +5006,7 @@ fn asmInputNeedsLocal(f: *Function, constraint: []const u8, value: CValue) bool 
 fn airAsm(f: *Function, inst: Air.Inst.Index) !CValue {
     const pt = f.dg.pt;
     const zcu = pt.zcu;
+    const target = &f.dg.mod.resolved_target.result;
     const unwrapped_asm = f.air.unwrapAsm(inst);
     const is_volatile = unwrapped_asm.is_volatile;
     const gpa = f.dg.gpa;
@@ -5134,7 +5144,12 @@ fn airAsm(f: *Function, inst: Air.Inst.Index) !CValue {
 
             try w.writeAll("__asm");
             if (is_volatile) try w.writeAll(" volatile");
-            try w.print("({f}", .{fmtStringLiteral(fixed_asm_source[0..dst_i], null)});
+            try w.writeByte('(');
+            if (target.cpu.arch.isArm() and dst_i != 0) {
+                // GCC on ARM does not use unified syntax by default, but our inline assembly does.
+                try w.writeAll("zig_arm_syntax_unified ");
+            }
+            try w.print("{f}", .{fmtStringLiteral(fixed_asm_source[0..dst_i], null)});
         }
 
         var locals_index = locals_begin;
@@ -5198,7 +5213,6 @@ fn airAsm(f: *Function, inst: Air.Inst.Index) !CValue {
             const field_name = clobbers_ty.structFieldName(field_index, zcu).toSlice(ip).?;
             assert(field_name.len != 0);
 
-            const target = &f.dg.mod.resolved_target.result;
             var c_name_buf: [16]u8 = undefined;
             const name =
                 if ((target.cpu.arch.isMips() or target.cpu.arch == .alpha) and field_name[0] == 'r') name: {
@@ -8025,7 +8039,7 @@ fn freeLocal(f: *Function, inst: ?Air.Inst.Index, local_index: LocalIndex, ref_i
         }
     }
     const gop = try f.free_locals_map.getOrPut(gpa, local);
-    if (!gop.found_existing) gop.value_ptr.* = .{};
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
     if (std.debug.runtime_safety) {
         // If this trips, an unfreeable allocation was attempted to be freed.
         assert(!f.allocs.contains(local_index));

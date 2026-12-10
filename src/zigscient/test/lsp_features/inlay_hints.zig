@@ -1,9 +1,9 @@
 const std = @import("std");
 const ls_kit = @import("ls-kit");
 
-const helper = @import("../helper.zig");
-const Context = @import("../context.zig").Context;
-const ErrorBuilder = @import("../ErrorBuilder.zig");
+const helper = @import("../harness/helper.zig");
+const Context = @import("../harness/context.zig").Context;
+const ErrorBuilder = @import("../harness/ErrorBuilder.zig");
 
 const types = ls_kit.lsp.types;
 const offsets = ls_kit.offsets;
@@ -308,16 +308,16 @@ test "comptime return types" {
 test "comptime return types - HashMap" {
     try testInlayHints(
         \\const std<type> = @import("std");
-        \\const boolMap<HashMap(i32,bool,AutoContext(i32))> = std.AutoHashMap(i32, bool).init(allocator);
-        \\const u32Map<HashMap(i32,u32,AutoContext(i32))> = std.AutoHashMap(i32, u32).init(allocator);
+        \\const boolMap<Custom(i32,bool,AutoContext(i32))> = try std.hash_map.Auto(i32, bool).initEnsureCapacity(gpa, 1);
+        \\const u32Map<Custom(i32,u32,AutoContext(i32))> = try std.hash_map.Auto(i32, u32).initEnsureCapacity(gpa, 1);
         \\const boolPtr<?*bool> = boolMap.getPtr(123);
         \\const u32Ptr<?*u32> = u32Map.getPtr(123);
     , .{ .kind = .Type });
 
     try testInlayHints(
         \\const std<type> = @import("std");
-        \\const map<HashMap(i32,HashMap(i32,void,AutoContext(i32)),AutoContext(i32))> = std.AutoHashMap(i32, std.AutoHashMap(i32, void)).init(allocator);
-        \\const value<?*HashMap(i32,void,AutoContext(i32))> = map.getPtr(123);
+        \\const map<Custom(i32,Custom(i32,void,AutoContext(i32)),AutoContext(i32))> = try std.hash_map.Auto(i32, std.hash_map.Auto(i32, void)).initEnsureCapacity(gpa, 1);
+        \\const value<?*Custom(i32,void,AutoContext(i32))> = map.getPtr(123);
         \\const double<?*void> = map.getPtr(123).?.*.getPtr(456);
     , .{ .kind = .Type });
 }
@@ -608,12 +608,12 @@ fn testInlayHints(source: []const u8, options: Options) !void {
     var ctx: Context = try .init();
     defer ctx.deinit();
 
-    ctx.server.config_manager.config.inlay_hints_show_parameter_name = options.kind == .Parameter;
-    ctx.server.config_manager.config.inlay_hints_show_variable_type_hints = options.kind == .Type;
-    ctx.server.config_manager.config.inlay_hints_show_builtin = options.show_builtin;
-    ctx.server.config_manager.config.inlay_hints_exclude_single_argument = options.exclude_single_argument;
-    ctx.server.config_manager.config.inlay_hints_hide_redundant_param_names = options.hide_redundant_param_names;
-    ctx.server.config_manager.config.inlay_hints_hide_redundant_param_names_last_token = options.hide_redundant_param_names_last_token;
+    ctx.server.settings_manager.settings.inlay_hints_show_parameter_name = options.kind == .Parameter;
+    ctx.server.settings_manager.settings.inlay_hints_show_variable_type_hints = options.kind == .Type;
+    ctx.server.settings_manager.settings.inlay_hints_show_builtin = options.show_builtin;
+    ctx.server.settings_manager.settings.inlay_hints_exclude_single_argument = options.exclude_single_argument;
+    ctx.server.settings_manager.settings.inlay_hints_hide_redundant_param_names = options.hide_redundant_param_names;
+    ctx.server.settings_manager.settings.inlay_hints_hide_redundant_param_names_last_token = options.hide_redundant_param_names_last_token;
 
     const test_uri = try ctx.addDocument(.{ .source = phr.new_source });
 

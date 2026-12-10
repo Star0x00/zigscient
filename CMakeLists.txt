@@ -276,14 +276,6 @@ set(ZIG_STAGE2_SOURCES
     lib/std/math/big.zig
     lib/std/math/big/int.zig
     lib/std/math/float.zig
-    lib/std/math/frexp.zig
-    lib/std/math/isinf.zig
-    lib/std/math/isnan.zig
-    lib/std/math/log.zig
-    lib/std/math/log10.zig
-    lib/std/math/log2.zig
-    lib/std/math/signbit.zig
-    lib/std/math/sqrt.zig
     lib/std/mem.zig
     lib/std/mem/Allocator.zig
     lib/std/meta.zig
@@ -443,7 +435,6 @@ set(ZIG_STAGE2_SOURCES
     src/link/Wasm/Object.zig
     src/link/aarch64.zig
     src/link/riscv.zig
-    src/link/table_section.zig
     src/link/tapi.zig
     src/link/tapi/Tokenizer.zig
     src/link/tapi/parse.zig
@@ -677,7 +668,7 @@ endif()
 
 set(BUILD_ZIG2_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-exe -ofmt=c -lc -OReleaseSmall
+  build-exe -ofmt=c -lc -Osmall
   --name zig2
   -femit-bin="${ZIG2_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"
@@ -696,7 +687,7 @@ add_custom_command(
 
 set(BUILD_COMPILER_RT_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-obj -ofmt=c -lc -OReleaseSmall
+  build-obj -ofmt=c -lc -Osmall
   --name compiler_rt
   -femit-bin="${ZIG_COMPILER_RT_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"
@@ -754,19 +745,19 @@ if(ZIG_EXTRA_BUILD_ARGS)
   list(APPEND ZIG_BUILD_ARGS ${ZIG_EXTRA_BUILD_ARGS})
 endif()
 
-set(ZIG_RELEASE_SAFE OFF CACHE BOOL "Build Zig as ReleaseSafe (with debug assertions on)")
+set(ZIG_RELEASE_SAFE OFF CACHE BOOL "Build Zig as -Osafe (with debug assertions on)")
 
 if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
-  list(APPEND ZIG_BUILD_ARGS -Doptimize=Debug)
+  list(APPEND ZIG_BUILD_ARGS -Doptimize=debug)
 else()
   if("${CMAKE_BUILD_TYPE}" STREQUAL "MinSizeRel")
-    list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseSmall)
+    list(APPEND ZIG_BUILD_ARGS -Doptimize=small)
   else()
     # Release and RelWithDebInfo
     if(ZIG_RELEASE_SAFE)
-      list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseSafe)
+      list(APPEND ZIG_BUILD_ARGS -Doptimize=safe)
     else()
-      list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseFast)
+      list(APPEND ZIG_BUILD_ARGS -Doptimize=fast)
     endif()
     if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
       list(APPEND ZIG_BUILD_ARGS -Dstrip)
