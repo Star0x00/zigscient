@@ -465,6 +465,7 @@ fn genBody(self: *FuncGen, body: []const Air.Inst.Index, coverage_point: Air.Cov
             .int_from_ptr    => try self.airIntFromPtr(inst),
             .error_cast      => try self.airNopCast(inst),
             .error_from_int  => try self.airNopCast(inst),
+            .freeze          => try self.airFreeze(inst),
             .int_from_error  => try self.airNopCast(inst),
             .union_from_enum => try self.airUnionFromEnum(inst),
             .breakpoint      => try self.airBreakpoint(inst),
@@ -3784,13 +3785,16 @@ fn airMod(self: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) Allo
     if (scalar_ty.isRuntimeFloat()) {
         const a = try self.buildFloatOp(.fmod, fast, inst_ty, 2, .{ lhs, rhs });
         const b = try self.buildFloatOp(.add, fast, inst_ty, 2, .{ a, rhs });
-        const c = try self.buildFloatOp(.fmod, fast, inst_ty, 2, .{ b, rhs });
         const zero = if (isByRef(inst_ty, zcu)) zero: {
             const zero = try o.builder.zeroInitConst(try o.lowerType(inst_ty, .in_memory));
             break :zero try o.lowerConstRef(zero, inst_ty.abiAlignment(zcu).toLlvm());
         } else try o.builder.zeroInitConst(try o.lowerType(inst_ty, .as_value));
-        const ltz = try self.buildFloatCmp(fast, .lt, inst_ty, .{ lhs, zero.toValue() });
-        return self.buildSelect(fast, inst_ty, ltz, c, a);
+        const a_ltz = try self.buildFloatCmp(fast, .lt, inst_ty, .{ a, zero.toValue() });
+        const a_nez = try self.buildFloatCmp(fast, .neq, inst_ty, .{ a, zero.toValue() });
+        const rhs_ltz = try self.buildFloatCmp(fast, .lt, inst_ty, .{ rhs, zero.toValue() });
+        const signs_differ = try self.wip.bin(.xor, a_ltz, rhs_ltz, "");
+        const need_correction = try self.wip.bin(.@"and", signs_differ, a_nez, "");
+        return self.buildSelect(fast, inst_ty, need_correction, b, a);
     }
     if (scalar_ty.isSignedInt(zcu)) {
         const ExpectedContents = [std.math.big.int.calcTwosCompLimbCount(256)]std.math.big.Limb;
@@ -4948,6 +4952,12 @@ fn airNopCast(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value 
     assert(isByRef(operand_ty, zcu) == isByRef(dest_ty, zcu));
     assert(operand_ty.abiSize(zcu) == dest_ty.abiSize(zcu));
     return fg.resolveInst(ty_op.operand);
+}
+
+fn airFreeze(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
+    const un_op = fg.air.instructions.items(.data)[@backingInt(inst)].un_op;
+    const operand = try fg.resolveInst(un_op);
+    return fg.wip.un(.freeze, operand, "");
 }
 
 fn airPtrFromInt(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {

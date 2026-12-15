@@ -14256,7 +14256,11 @@ fn netLookupFallible(
         } else AF.UNSPEC;
 
         const hints: posix.addrinfo = .{
-            .flags = .{ .CANONNAME = options.canonical_name_buffer != null, .NUMERICSERV = true },
+            .flags = .{
+                .CANONNAME = options.canonical_name_buffer != null,
+                .NUMERICSERV = true,
+                .ADDRCONFIG = true,
+            },
             .family = family,
             .socktype = SOCK.STREAM,
             .protocol = IPPROTO.TCP,
@@ -16970,7 +16974,7 @@ fn windowsCreateProcess(
             .DIRECTORY => return syscall.fail(error.FileNotFound),
             .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
             .INVALID_NAME => return syscall.fail(error.InvalidName),
-            .FILENAME_EXCED_RANGE => return syscall.fail(error.NameTooLong),
+            .FILENAME_EXCED_RANGE => return syscall.fail(error.ArgumentListTooLong),
             .SHARING_VIOLATION => return syscall.fail(error.FileBusy),
             .COMMITMENT_LIMIT => return syscall.fail(error.SystemResources),
 
@@ -17575,7 +17579,7 @@ pub fn posixExecveat(
         }
     }) {
         .FAULT => |err| return errnoBug(err), // Bad pointer parameter.
-        .@"2BIG" => return error.SystemResources,
+        .@"2BIG" => return error.ArgumentListTooLong,
         .MFILE => return error.ProcessFdQuotaExceeded,
         .NAMETOOLONG => return error.NameTooLong,
         .NFILE => return error.SystemFdQuotaExceeded,
@@ -17890,7 +17894,7 @@ fn spawnDarwin(
         .SUCCESS => {},
         .AGAIN => return error.SystemResources,
         .INVAL => |err| return errnoBug(err),
-        .@"2BIG" => return error.SystemResources,
+        .@"2BIG" => return error.ArgumentListTooLong,
         .ACCES => return error.AccessDenied,
         .FAULT => |err| return errnoBug(err),
         .IO => return error.FileSystem,

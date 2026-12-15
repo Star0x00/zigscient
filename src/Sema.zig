@@ -1152,7 +1152,7 @@ fn analyzeBodyInner(
             .alloc_comptime_mut           => try sema.zirAllocComptime(block, inst),
             .make_ptr_const               => try sema.zirMakePtrConst(block, inst),
             .anyframe_type                => try sema.zirAnyframeType(block, inst),
-            .cat                    => try sema.zirCat(block, inst),
+            .cat                          => try sema.zirCat(block, inst),
             .array_type                   => try sema.zirArrayType(block, inst),
             .array_type_sentinel          => try sema.zirArrayTypeSentinel(block, inst),
             .reify_int                    => try sema.zirReifyInt(block, inst),
@@ -1184,6 +1184,7 @@ fn analyzeBodyInner(
             .elem_ptr_load                => try sema.zirElemPtrLoad(block, inst),
             .elem_val_imm                 => try sema.zirElemValImm(block, inst),
             .elem_type                    => try sema.zirElemType(block, inst),
+            .freeze                       => try sema.zirFreeze(block, inst),
             .indexable_ptr_elem_type      => try sema.zirIndexablePtrElemType(block, inst),
             .splat_op_result_ty           => try sema.zirSplatOpResultType(block, inst),
             .from_backing_int_arg_ty      => try sema.zirFromBackingIntArgTy(block, inst),
@@ -7468,6 +7469,38 @@ fn zirElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return Air.internedToRef(ptr_ty.childType(zcu).toIntern());
 }
 
+fn zirFreeze(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
+    const operand_src = block.builtinCallArgSrc(un_node.src_node, 0);
+    const operand = sema.resolveInst(un_node.operand);
+    const operand_ty = sema.typeOf(operand);
+    const scalar_ty = operand_ty.scalarType(zcu);
+
+    switch (scalar_ty.zigTypeTag(zcu)) {
+        .int, .bool => {},
+        else => return sema.fail(block, operand_src, "expected integer, bool, or vector; found {qf}", .{
+            operand_ty.fmt(zcu),
+        }),
+    }
+
+    if (sema.resolveValue(operand)) |val| {
+        if (!val.isUndef(zcu)) return operand;
+        const scalar_value: Value = switch (scalar_ty.zigTypeTag(zcu)) {
+            .bool => .false,
+            .int => .fromInterned(try pt.intern(.{ .int = .{
+                .ty = scalar_ty.toIntern(),
+                .storage = .{ .u64 = 0 },
+            } })),
+            else => unreachable,
+        };
+        return .fromValue(try splat(sema, operand_ty, scalar_value));
+    }
+
+    return block.addUnOp(.freeze, operand);
+}
+
 fn zirIndexablePtrElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -8908,6 +8941,7 @@ fn checkMergeAllowed(sema: *Sema, block: *Block, src: LazySrcLoc, peer_ty: Type)
 
     const as = peer_ty.ptrAddressSpace(zcu);
     if (!target_util.addrSpaceIsLogical(target, as)) return;
+    if (target_util.spirvVariablePointersEnabled(target, as)) return;
 
     return sema.failWithOwnedErrorMsg(block, msg: {
         const msg = try sema.errMsg(src, "value with non-mergable pointer type '{f}' depends on runtime control flow", .{peer_ty.fmt(zcu)});
@@ -22797,7 +22831,9 @@ fn checkLogicalPtrOperation(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Typ
     if (zcu.intern_pool.indexToKey(ty.toIntern()) == .ptr_type) {
         const target = zcu.getTarget();
         const as = ty.ptrAddressSpace(zcu);
-        if (target_util.addrSpaceIsLogical(target, as)) {
+        if (target_util.addrSpaceIsLogical(target, as) and
+            !target_util.spirvVariablePointersEnabled(target, as))
+        {
             return sema.failWithOwnedErrorMsg(block, msg: {
                 const msg = try sema.errMsg(src, "illegal operation on logical pointer of type '{f}'", .{ty.fmt(zcu)});
                 errdefer msg.destroy(sema.gpa);
@@ -22852,20 +22888,19 @@ fn checkLogicalPtrCast(
     }
 }
 
-fn checkVectorElemType(
-    sema: *Sema,
-    block: *Block,
-    ty_src: LazySrcLoc,
-    ty: Type,
-) CompileError!void {
+fn validVectorElemType(ty: Type, zcu: *const Zcu) bool {
+    return switch (ty.zigTypeTag(zcu)) {
+        .int, .float, .bool => true,
+        .optional, .pointer => ty.isPtrAtRuntime(zcu),
+        else => false,
+    };
+}
+
+fn checkVectorElemType(sema: *Sema, block: *Block, ty_src: LazySrcLoc, ty: Type) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    switch (ty.zigTypeTag(zcu)) {
-        .int, .float, .bool => return,
-        .optional, .pointer => if (ty.isPtrAtRuntime(zcu)) return,
-        else => {},
-    }
-    return sema.fail(block, ty_src, "expected integer, float, bool, or pointer for the vector element type; found '{f}'", .{ty.fmt(zcu)});
+    if (validVectorElemType(ty, zcu)) return;
+    return sema.fail(block, ty_src, "expected integer, float, bool, or pointer for the vector element type; found {qf}", .{ty.fmt(zcu)});
 }
 
 fn checkFloatType(
@@ -31737,7 +31772,7 @@ fn analyzeSlice(
             if (!end_is_len) {
                 const end = if (by_length) end: {
                     const len = try sema.coerce(block, .usize, uncasted_end_opt, end_src);
-                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, false);
+                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, true);
                     break :end try sema.coerce(block, .usize, uncasted_end, end_src);
                 } else try sema.coerce(block, .usize, uncasted_end_opt, end_src);
                 if (try sema.resolveDefinedValue(block, end_src, end)) |end_val| {
@@ -31778,7 +31813,7 @@ fn analyzeSlice(
             if (!end_is_len) {
                 const end = if (by_length) end: {
                     const len = try sema.coerce(block, .usize, uncasted_end_opt, end_src);
-                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, false);
+                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, true);
                     break :end try sema.coerce(block, .usize, uncasted_end, end_src);
                 } else try sema.coerce(block, .usize, uncasted_end_opt, end_src);
                 if (try sema.resolveDefinedValue(block, end_src, end)) |end_val| {
@@ -31824,7 +31859,7 @@ fn analyzeSlice(
         if (!end_is_len) {
             if (by_length) {
                 const len = try sema.coerce(block, .usize, uncasted_end_opt, end_src);
-                const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, false);
+                const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, true);
                 break :e try sema.coerce(block, .usize, uncasted_end, end_src);
             } else break :e try sema.coerce(block, .usize, uncasted_end_opt, end_src);
         }
@@ -35225,7 +35260,7 @@ pub fn analyzeMemoizedState(sema: *Sema, stage: InternPool.MemoizedStateStage) C
     const ip = &zcu.intern_pool;
 
     // This `Block` acts kind of like it's evaluating a `comptime` declaration in the root source
-    // file of the standard library. In particular, its namespace is the root std namespace.
+    // file of the Zig Standard Module. In particular, its namespace is the root std namespace.
     var block: Block = block: {
         // Get the main struct type of the root source file of `std`. No need for a reference entry
         // because `std` is always an analysis root.

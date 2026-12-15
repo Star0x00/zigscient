@@ -52,6 +52,7 @@ pub fn build(b: *std.Build) !void {
             .target = b.graph.host,
             .optimize = .debug,
         }),
+        .zig_lib_dir = b.path("lib"),
     });
 
     const langref_file = try generateLangRef(b, doctest_exe, "doc/langref");
@@ -110,6 +111,7 @@ pub fn build(b: *std.Build) !void {
                 }),
             }},
         }),
+        .zig_lib_dir = b.path("lib"),
     });
     const run_update_cpu_features = b.addRunArtifact(update_cpu_features);
     run_update_cpu_features.addPassthruArgs();
@@ -189,8 +191,6 @@ pub fn build(b: *std.Build) !void {
     const spirv_test_executor = b.option([]const u8, "spirv-test-executor", "Path to the SPIR-V test executor");
     const spirv_test_drivers: []const tests.SpirvDriver = b.option([]const tests.SpirvDriver, "spirv-test-driver", "Driver(s) to run the SPIR-V tests on") orelse &.{};
     const spirv_test_lock_dir = b.option([]const u8, "spirv-test-lock-dir", "Directory in which SPIR-V test executors store advisory device locks");
-
-    const test_runner_no_batch = b.option(bool, "test-runner-no-batch", "Disable batching of runner-based tests") orelse false;
 
     if (!skip_install_lib_files) {
         b.installDirectory(.{
@@ -448,7 +448,7 @@ pub fn build(b: *std.Build) !void {
         null;
 
     const fmt_include_paths = b.pathList(&.{ "lib", "src", "test", "tools", "build.zig", "build.zig.zon" });
-    const fmt_exclude_paths = b.pathList(&.{"test/behavior/zon"});
+    const fmt_exclude_paths = b.pathList(&.{ "test/behavior/zon", "doc/build/fmt_check" });
     const do_fmt = b.addFmt(.{
         .paths = fmt_include_paths,
         .exclude_paths = fmt_exclude_paths,
@@ -653,6 +653,7 @@ pub fn build(b: *std.Build) !void {
                 .target = b.graph.host,
                 .root_source_file = b.path("tools/update_mingw.zig"),
             }),
+            .zig_lib_dir = b.path("lib"),
         });
         const update_mingw_run = b.addRunArtifact(update_mingw_exe);
         update_mingw_run.addDirectoryArg2(b.path("lib"), .{});
@@ -679,6 +680,7 @@ pub fn build(b: *std.Build) !void {
                 .{ .name = "preprocessor", .module = mingw_preprocessor_mod },
             },
         }),
+        .zig_lib_dir = b.path("lib"),
     });
     const check_mingw_run = b.addRunArtifact(check_mingw_exe);
     check_mingw_run.addDirectoryArg2(b.path("lib/libc/mingw"), .{});
@@ -691,6 +693,7 @@ pub fn build(b: *std.Build) !void {
                 .root_source_file = b.path("tools/gen_parser_oracle.zig"),
                 .target = b.graph.host,
             }),
+            .zig_lib_dir = b.path("lib"),
         });
 
         const gen_oracle_step = b.step("gen-parser-oracle", "Regenerate lib/std/zig/parser_generated_oracle.zig from doc/langref/grammar.peg");
@@ -722,12 +725,15 @@ pub fn build(b: *std.Build) !void {
             .target = b.graph.host,
             .optimize = optimize,
         }),
+        .zig_lib_dir = b.path("lib"),
     });
     b.step("runner", "Compile the compiler test runner").dependOn(&runner.step);
     const runner_opts: tests.RunnerOptions = .{
         .test_filters = test_filters,
         .test_target_filters = test_target_filters,
         .test_extra_targets = test_extra_targets,
+        .no_batch = b.option(bool, "test-runner-no-batch", "Disable batching of runner-based tests") orelse no_matrix,
+        .no_matrix = no_matrix,
         .skip_non_native = skip_non_native,
         .skip_wasm = skip_wasm,
         .skip_freebsd = skip_freebsd,
@@ -744,8 +750,6 @@ pub fn build(b: *std.Build) !void {
         .llvm_has_xtensa = llvm_has_xtensa,
         .gdb = b.option([]const u8, "gdb", "path to gdb binary"),
         .lldb = b.option([]const u8, "lldb", "path to lldb binary"),
-
-        .no_batch = test_runner_no_batch,
     };
 
     const test_compiler_step = b.step("test-compiler", "Run the compiler tests");
@@ -793,6 +797,7 @@ pub fn build(b: *std.Build) !void {
                 .target = target,
                 .optimize = optimize,
             }),
+            .zig_lib_dir = b.path("lib"),
         });
         objdump_step.dependOn(&b.addInstallArtifact(objdump_exe, .{}).step);
 
@@ -804,6 +809,7 @@ pub fn build(b: *std.Build) !void {
                 .target = target,
                 .optimize = optimize,
             }),
+            .zig_lib_dir = b.path("lib"),
         });
         maker_step.dependOn(&b.addInstallArtifact(maker_exe, .{}).step);
     }
@@ -924,6 +930,7 @@ fn addCompilerStep(b: *std.Build, options: AddCompilerModOptions) *std.Build.Ste
         .name = "zigscient",
         // .max_rss = 8_700_000_000,
         .root_module = addCompilerMod(b, options),
+        .zig_lib_dir = b.path("lib"),
     });
     exe.stack_size = stack_size;
 
@@ -1674,7 +1681,7 @@ fn generateLangRef(b: *std.Build, doctest_exe: *std.Build.Step.Compile, doc_dir_
         cmd.addDirectoryArg2(.cache_root, .{});
 
         cmd.addArg("--zig-lib-dir");
-        cmd.addDirectoryArg2(.zig_lib, .{});
+        cmd.addDirectoryArg2(b.path("lib"), .{});
 
         cmd.addArg("-i");
         cmd.addFileArg2(b.path(b.fmt("{s}/{s}", .{ doc_dir_path, entry.path })), .{});
@@ -1690,6 +1697,7 @@ fn generateLangRef(b: *std.Build, doctest_exe: *std.Build.Step.Compile, doc_dir_
             .target = b.graph.host,
             .optimize = .debug,
         }),
+        .zig_lib_dir = b.path("lib"),
     });
 
     const docgen_cmd = b.addRunArtifact(docgen_exe);

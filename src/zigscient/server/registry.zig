@@ -9,6 +9,7 @@ const std = @import("std");
 const ls_kit = @import("ls-kit");
 const lsp = ls_kit.lsp;
 
+const cancel = @import("cancel.zig");
 const documents = @import("documents.zig");
 const lifecycle = @import("lifecycle.zig");
 
@@ -46,7 +47,11 @@ pub const Scope = enum {
 pub const Dispatch = enum {
     /// Runs in `server.wait_group`, concurrently with the loop and with other
     /// tasks. Handlers here must only touch state protected by a lock or by
-    /// ownership (see `server-loop-semantics.md` §9).
+    /// ownership (see `server-loop-semantics.md` §9). **Requests** here must
+    /// also be read-only: P3 registers them for `$/cancelRequest` and may
+    /// answer `RequestCancelled` instead of their result after the handler
+    /// already ran, so a mutation could land while the client sees an error
+    /// (`cancel.zig`, P3 risks). Not expressible in this type.
     concurrent,
     /// Runs on the loop thread after `server.wait_group` and
     /// `document_store.maker_run_group` are drained. For handlers that mutate
@@ -69,6 +74,11 @@ pub const Method = struct {
     func: []const u8,
 };
 
+/// Every entry is a *typed* method: `Message` parses its `params` strictly,
+/// so a malformed payload fails parsing instead of falling through to
+/// `.other`. In the reader lane that is fatal (`ParseError` -> lane exit ->
+/// `main` exit; `server-loop-semantics.md` §7.4). Adding a method therefore
+/// changes malformed-input behavior for that name; decide and document it.
 pub const all = [_]Method{
     // requests
     .{ .name = "initialize", .kind = .request, .dispatch = .serialized, .Module = lifecycle, .func = "initializeHandler" },
@@ -95,6 +105,11 @@ pub const all = [_]Method{
     .{ .name = "textDocument/selectionRange", .kind = .request, .dispatch = .concurrent, .scope = .feature, .Module = selection_range, .func = "selectionRangeHandler" },
 
     // notifications
+    // `.concurrent` so the handler re-applies the cancel in a worker;
+    // the lane already applied it at receipt. The generated `CancelParams` has
+    // only `id`, so no method-match guard exists (documented residual: ABA id
+    // reuse).
+    .{ .name = "$/cancelRequest", .kind = .notification, .dispatch = .concurrent, .Module = cancel, .func = "cancelRequestHandler" },
     .{ .name = "initialized", .kind = .notification, .dispatch = .serialized, .Module = lifecycle, .func = "initializedHandler" },
     .{ .name = "exit", .kind = .notification, .dispatch = .serialized, .Module = lifecycle, .func = "exitHandler" },
     .{ .name = "textDocument/didOpen", .kind = .notification, .dispatch = .serialized, .Module = documents, .func = "openDocumentHandler" },

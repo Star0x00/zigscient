@@ -1479,10 +1479,12 @@ fn configure(graph: *Graph, options: ConfigureOptions) ConfigureError!ScannedCon
                 if (options.print_configuration == .tree) {
                     const NO_COLOR = EnvVar.NO_COLOR.isSet(&graph.environ_map);
                     const CLICOLOR_FORCE = EnvVar.CLICOLOR_FORCE.isSet(&graph.environ_map);
-                    printPkgTree(.{
+                    var terminal: Io.Terminal = .{
                         .writer = initStdoutWriter(io),
                         .mode = try .detect(io, .stdout(), NO_COLOR, CLICOLOR_FORCE),
-                    }, arena, graph.global_cache_root, &job_queue, &fetch, &fork_set) catch |err| switch (err) {
+                        .style = .reset,
+                    };
+                    printPkgTree(&terminal, arena, graph.global_cache_root, &job_queue, &fetch, &fork_set) catch |err| switch (err) {
                         error.WriteFailed => return error.StdoutWriteFailed,
                         else => |e| return e,
                     };
@@ -2072,7 +2074,7 @@ fn validateInstances(
 }
 
 fn printPkgTree(
-    terminal: Io.Terminal,
+    terminal: *Io.Terminal,
     arena: Allocator,
     global_cache_root: Cache.Directory,
     job_queue: *const Fetch.JobQueue,
@@ -2111,7 +2113,7 @@ fn printPkgTree(
 }
 
 const PrintPkgTree = struct {
-    terminal: Io.Terminal,
+    terminal: *Io.Terminal,
     arena: Allocator,
     global_cache_root: Cache.Directory,
     job_queue: *const Fetch.JobQueue,
@@ -2951,7 +2953,7 @@ fn prepare(
     const gpa = maker.gpa;
     const graph = maker.graph;
     const arena = graph.arena;
-    const seed: u32 = graph.random_seed;
+    const seed: u64 = graph.random_seed;
     const initial_steps = &maker.initial_steps;
     const step_stack = &maker.step_stack;
     const c = &maker.scanned_config.configuration;
@@ -3212,17 +3214,16 @@ fn makeSteps(
 
         const stderr = try io.lockStderr(&stdio_buffer_allocation, graph.stderr_mode);
         defer io.unlockStderr();
-        const t = stderr.terminal();
+        var t = stderr.terminal();
         const w = &stderr.file_writer.interface;
 
         const total_count = success_count + failure_count + pending_count + skipped_count;
-        t.setColor(.cyan) catch {};
-        t.setColor(.bold) catch {};
+        try t.setStyle(.{ .color = .cyan, .weight = .bold });
         w.writeAll("Build Summary: ") catch {};
-        t.setColor(.reset) catch {};
+        try t.setStyle(.reset);
         w.print("{d}/{d} steps succeeded", .{ success_count, total_count }) catch {};
         {
-            t.setColor(.dim) catch {};
+            try t.setStyle(.{ .weight = .dim });
             var first = true;
             if (skipped_count > 0) {
                 w.print("{s}{d} skipped", .{ if (first) " (" else ", ", skipped_count }) catch {};
@@ -3233,12 +3234,12 @@ fn makeSteps(
                 first = false;
             }
             if (!first) w.writeByte(')') catch {};
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
         }
 
         if (test_count > 0) {
             w.print("; {d}/{d} tests passed", .{ test_pass_count, test_count }) catch {};
-            t.setColor(.dim) catch {};
+            try t.setStyle(.{ .weight = .dim });
             var first = true;
             if (test_skip_count > 0) {
                 w.print("{s}{d} skipped", .{ if (first) " (" else ", ", test_skip_count }) catch {};
@@ -3257,7 +3258,7 @@ fn makeSteps(
                 first = false;
             }
             if (!first) w.writeByte(')') catch {};
-            t.setColor(.reset) catch {};
+            try t.setColor(.reset);
         }
 
         w.writeByte('\n') catch {};
@@ -3271,7 +3272,7 @@ fn makeSteps(
         var print_node: PrintNode = .{ .parent = null };
         if (maker.initial_steps.count() == 0) {
             print_node.last = true;
-            printTreeStep(maker, c.default_step, t, &print_node, &step_stack_copy) catch |err| switch (err) {
+            printTreeStep(maker, c.default_step, &t, &print_node, &step_stack_copy) catch |err| switch (err) {
                 error.Canceled => |e| return e,
                 else => {},
             };
@@ -3293,7 +3294,7 @@ fn makeSteps(
             };
             for (maker.initial_steps.keys(), 0..) |step_index, i| {
                 print_node.last = i + 1 == last_index;
-                printTreeStep(maker, step_index, t, &print_node, &step_stack_copy) catch |err| switch (err) {
+                printTreeStep(maker, step_index, &t, &print_node, &step_stack_copy) catch |err| switch (err) {
                     error.Canceled => |e| return e,
                     else => {},
                 };
@@ -3309,10 +3310,10 @@ fn makeSteps(
         if (maker.error_style.verboseContext()) break :code 1; // failure; print build command
         break :code 2; // failure; do not print build command
     };
+    cleanup_task.await(io); // There is a defer above but an exit below.
     if (code == 0) {
         return cleanExit(io, maker.scanned_config);
     }
-    cleanup_task.await(io); // There is a defer above but an exit below.
     _ = io.lockStderr(&.{}, graph.stderr_mode) catch {};
     process.exit(code);
 }
@@ -3462,7 +3463,8 @@ fn makeStep(
     {
         const stderr = try io.lockStderr(&stdio_buffer_allocation, graph.stderr_mode);
         defer io.unlockStderr();
-        printErrorMessages(maker, step_index, .{}, stderr.terminal(), maker.error_style, maker.multiline_errors) catch |err| switch (err) {
+        var terminal = stderr.terminal();
+        printErrorMessages(maker, step_index, .{}, &terminal, maker.error_style, maker.multiline_errors) catch |err| switch (err) {
             error.Canceled => |e| return e,
             error.WriteFailed => switch (stderr.file_writer.err.?) {
                 error.Canceled => |e| return e,
@@ -3510,7 +3512,7 @@ fn makeStep(
 fn printTreeStep(
     maker: *Maker,
     step_index: Configuration.Step.Index,
-    stderr: Io.Terminal,
+    stderr: *Io.Terminal,
     parent_node: *PrintNode,
     step_stack: *std.array_hash_map.Auto(Configuration.Step.Index, void),
 ) !void {
@@ -3572,7 +3574,7 @@ fn printTreeStep(
     }
 }
 
-fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: Io.Terminal) !void {
+fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: *Io.Terminal) !void {
     const s = maker.stepByIndex(step_index);
     const writer = stderr.writer;
     switch (s.state) {
@@ -3695,7 +3697,7 @@ fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: 
 fn printStepFailure(
     maker: *Maker,
     step_index: Configuration.Step.Index,
-    stderr: Io.Terminal,
+    stderr: *Io.Terminal,
     dim: bool,
 ) !void {
     const w = stderr.writer;
@@ -3892,7 +3894,7 @@ pub fn printErrorMessages(
     maker: *Maker,
     failing_step_index: Configuration.Step.Index,
     options: ErrorBundle.RenderOptions,
-    stderr: Io.Terminal,
+    stderr: *Io.Terminal,
     error_style: ErrorStyle,
     multiline_errors: MultilineErrors,
 ) !void {
@@ -4027,6 +4029,10 @@ fn cleanTmpFiles(maker: *Maker, steps: []const Configuration.Step.Index) void {
         const tmp_path = generatedPath(maker, wf.generated_directory);
         tmp_path.root_dir.handle.deleteTree(io, tmp_path.subPathOrDot()) catch |err|
             log.warn("failed to delete temporary path {f}: {t}", .{ tmp_path, err });
+        // Now that the temporary directory has been deleted we will need to rerun this step on a future update.
+        assert(maker.invalidateResult(step) catch |err| switch (err) {
+            error.MustReconfigure => unreachable, // this is a tmp write files step
+        });
     }
 }
 
@@ -4794,9 +4800,9 @@ const Fork = struct {
     }
 };
 
-fn parseRandomSeed(arg: []const u8) u32 {
-    return std.fmt.parseUnsigned(u32, arg, 0) catch |err|
-        fatal("failed parsing random seed {q} as unsigned 32-bit integer: {t}", .{ arg, err });
+fn parseRandomSeed(arg: []const u8) u64 {
+    return std.fmt.parseUnsigned(u64, arg, 0) catch |err|
+        fatal("failed parsing random seed {q} as unsigned 64-bit integer: {t}", .{ arg, err });
 }
 
 fn randInt(io: Io, comptime T: type) T {
