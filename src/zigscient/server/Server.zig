@@ -29,6 +29,8 @@ const jsonrpc = @import("transport.zig");
 const diagnostics_gen = ls_kit.diagnostics;
 
 pub const Workspace = @import("Workspace.zig");
+const WorkspaceStore = @import("WorkspaceStore.zig");
+const Preopen = @import("Preopen.zig");
 
 const log = std.log.scoped(.ls_server);
 
@@ -101,7 +103,10 @@ ip: InternPool = undefined,
 pending_show_messages: std.ArrayList(types.window.ShowMessageParams) = .empty,
 client_capabilities: capabilities.ClientCapabilities = .{},
 diagnostics_collection: DiagnosticsCollection,
-workspaces: std.ArrayList(Workspace) = .empty,
+workspaces: WorkspaceStore = .{},
+/// One cancellable background walk per registered workspace. Loop-owned like
+/// `workspaces`; `destroy` cancels and waits for it before the store deinits.
+preopen: Preopen,
 
 pub const Error = FeatureContext.Error;
 
@@ -341,6 +346,7 @@ pub fn create(options: CreateOptions) std.mem.Allocator.Error!*Server {
             .write_gate = &server.client_writes_closed,
         },
         .cancel_table = cancel.Table.init(io, allocator),
+        .preopen = Preopen.init(io, allocator),
     };
     server.document_store.settings = createResolvedSettings(server.settings_manager);
 
@@ -362,9 +368,9 @@ pub fn destroy(server: *Server) void {
     // count here is a forgotten deregistration.
     std.debug.assert(server.cancel_table.count() == 0);
     server.cancel_table.deinit();
+    server.preopen.deinit();
     server.document_store.deinit();
     server.ip.deinit(server.allocator);
-    for (server.workspaces.items) |*workspace| workspace.deinit(server.allocator);
     server.workspaces.deinit(server.allocator);
     server.diagnostics_collection.deinit();
     server.client_capabilities.deinit(server.allocator);
@@ -492,7 +498,7 @@ pub fn loop(server: *Server) LoopError!void {
                     // Registration may have degraded to `null` on OOM; the
                     // count is "would have been cancellable", not "registered".
                     if (isCancellableRequest(inbound.message)) server.requests_dispatched += 1;
-                    server.wait_group.async(server.io, processMessageReportError, .{ server, inbound.arena, inbound.message, inbound.token });
+                    server.wait_group.async(server.io, processMessageInTask, .{ server, inbound.arena, inbound.message, inbound.token });
                 },
                 .serialized, .ordered => |dispatch| {
                     const start = std.Io.Timestamp.now(server.io, .awake);
@@ -510,7 +516,13 @@ pub fn loop(server: *Server) LoopError!void {
                     }
                     const drained_at = std.Io.Timestamp.now(server.io, .awake);
 
-                    try server.processMessageReportError(inbound.arena, inbound.message, inbound.token);
+                    // The message and everything the handler allocates live in
+                    // this arena. The defer is scoped to this branch, so the
+                    // slow log below still reads a live message.
+                    var arena_allocator = inbound.arena.promote(server.allocator);
+                    defer arena_allocator.deinit();
+
+                    try server.processMessageReportError(arena_allocator.allocator(), inbound.message, inbound.token);
 
                     const handled_ns = std.Io.Timestamp.now(server.io, .awake).nanoseconds - start.nanoseconds;
                     const waited_ns = drained_at.nanoseconds - start.nanoseconds;
@@ -930,22 +942,40 @@ fn processMessage(server: *Server, arena: std.mem.Allocator, message: Message, t
     return null;
 }
 
-fn processMessageReportError(server: *Server, arena_state: std.heap.ArenaAllocator.State, message: Message, token: ?*cancel.Token) std.Io.Cancelable!void {
-    var arena_allocator = arena_state.promote(server.allocator);
-    defer arena_allocator.deinit(); // runs last
-    // The token must leave the table before the arena deinits — the
-    // table key is the arena-backed id, and the lane dereferences the token
-    // under the mutex. Declared after the deinit defer, so it runs first. The
-    // loop's per-iteration defer is too early for `.concurrent` messages: it
-    // runs right after `wait_group.async`, while the worker is still running.
+/// Runs one already-validated message. `arena` must stay alive until this
+/// returns: the message and everything the handler allocates live there.
+fn processMessageReportError(
+    server: *Server,
+    arena: std.mem.Allocator,
+    message: Message,
+    token: ?*cancel.Token,
+) std.Io.Cancelable!void {
+    // The token must leave the table before the arena deinits — the table key
+    // is the arena-backed id, and the lane dereferences the token under the
+    // mutex. Both callers dispose the arena after this returns: the loop's
+    // defer encloses the synchronous call, and `processMessageInTask` declares
+    // its defer before calling. Keep both orderings.
     defer if (token) |t| server.cancel_table.remove(t);
 
-    if (server.processMessage(arena_allocator.allocator(), message, token)) |json_message| {
-        server.allocator.free(json_message orelse return);
+    if (server.processMessage(arena, message, token)) |json_message| {
+        if (json_message) |jm| server.allocator.free(jm);
     } else |err| {
         if (err == error.Canceled) return error.Canceled;
         try server.reportMessageError(message, err);
     }
+}
+
+/// Detached-task entry point. The loop hands over the parse arena by value so
+/// it can keep reading; this task owns the arena for the message's lifetime.
+fn processMessageInTask(
+    server: *Server,
+    arena_state: std.heap.ArenaAllocator.State,
+    message: Message,
+    token: ?*cancel.Token,
+) std.Io.Cancelable!void {
+    var arena_allocator = arena_state.promote(server.allocator);
+    defer arena_allocator.deinit();
+    try server.processMessageReportError(arena_allocator.allocator(), message, token);
 }
 
 /// Report a handler failure. Runs on whichever thread handled the message, so it
@@ -1066,14 +1096,14 @@ fn handleResponse(server: *Server, response: lsp.JsonRPCMessage.Response) Error!
     defer tracy_zone.end();
 
     if (response.id == null) {
-        log.warn("received response from client without id!", .{});
+        log.warn("received response from client without id", .{});
         return;
     }
 
     const id: []const u8 = switch (response.id.?) {
         .string => |id| id,
         .number => |id| {
-            log.warn("received response from client with numeric id '{d}' that has no handler!", .{id});
+            log.warn("received response from client with numeric id '{d}' that has no handler", .{id});
             return;
         },
     };
@@ -1081,7 +1111,7 @@ fn handleResponse(server: *Server, response: lsp.JsonRPCMessage.Response) Error!
     const result = switch (response.result_or_error) {
         .result => |result| result,
         .@"error" => |err| {
-            log.err("Error response for '{s}': {}, {s}", .{ id, err.code, err.message });
+            log.err("error response for '{s}': {}, {s}", .{ id, err.code, err.message });
             if (std.mem.eql(u8, id, request_ids.configuration)) {
                 log.debug("configuration: response #{d} failed", .{server.config_request_seq});
                 server.config_request_in_flight = false;
@@ -1118,7 +1148,7 @@ fn handleResponse(server: *Server, response: lsp.JsonRPCMessage.Response) Error!
     {
         // Responses we deliberately ignore; the request itself already did its job.
     } else {
-        log.warn("received response from client with string id '{s}' that has no handler!", .{id});
+        log.warn("received response from client with string id '{s}' that has no handler", .{id});
     }
 }
 

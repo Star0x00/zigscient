@@ -1,7 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const Ast = std.zig.Ast;
 const InternPool = @import("InternPool.zig");
 
@@ -525,6 +525,7 @@ const Writer = struct {
             .c_va_start,
             .in_comptime,
             .value_placeholder,
+            .deprecated,
             => try self.writeExtNode(stream, extended),
 
             .builtin_src => {

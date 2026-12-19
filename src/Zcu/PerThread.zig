@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const Ast = std.zig.Ast;
 const AstGen = std.zig.AstGen;
 const BigIntConst = std.math.big.int.Const;
@@ -1225,6 +1225,10 @@ fn analyzeMemoizedState(
     };
     defer sema.deinit();
 
+    // No need to call `Sema.flushExports` or `Zcu.populateDeprecatedUseFromSema` here, because this
+    // `Sema` will not actually analyze any ZIR. Instead, these "memoized state" analysis units only
+    // exist to record the dependencies needed to access special declarations such as
+    // `std.lang.Type`.
     return sema.analyzeMemoizedState(stage);
 }
 
@@ -1382,9 +1386,9 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
     const result_ref = try sema.resolveInlineBody(&block, value_body, inst_resolved.inst);
     assert(result_ref == .void_value); // AstGen should always uphold this
 
-    // Nothing else to do -- for a comptime decl, all we care about are the side effects.
-    // Just make sure to `flushExports`.
+    // For a comptime decl, all we care about are the side effects.
     try sema.flushExports();
+    try zcu.populateDeprecatedUseFromSema(&sema);
 }
 
 /// Ensures that the layout of the given `struct`, `union`, or `enum` type is fully up-to-date,
@@ -1489,9 +1493,8 @@ pub fn ensureTypeLayoutUpToDate(
         error.ComptimeBreak => unreachable,
     };
 
-    sema.flushExports() catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-    };
+    try sema.flushExports();
+    try zcu.populateDeprecatedUseFromSema(&sema);
 
     // We don't need to `markDependeeOutdated`/`markPoDependeeUpToDate` here, because we already
     // marked the layout as outdated at the top of this function. However, we do need to tell the
@@ -1510,13 +1513,14 @@ pub fn ensureTypeLayoutUpToDate(
         const ds = zcu.lsp_document_store.?;
         const src_node = Zir.getTypeDeclSrcNode(zir, resolved.inst) orelse break :blk;
         const lsp_doc = ds.getHandle(uri) orelse break :blk;
+        const compilation_id = comp.lsp_compilation_id orelse break :blk;
         lsp_doc.computed_data.lock.lockUncancelable(comp.io);
         defer lsp_doc.computed_data.lock.unlock(comp.io);
         lsp_doc.computed_data.build = comp.lsp_comp_build;
         try lsp_doc.computed_data.type_decls.put(
             ds.allocator,
             src_node,
-            .{ .ty = ty, .tid = pt.tid },
+            .{ .ty = ty, .tid = pt.tid, .compilation_id = compilation_id },
         );
     }
 }
@@ -1611,9 +1615,8 @@ pub fn ensureStructDefaultsUpToDate(
         error.ComptimeBreak => unreachable,
     };
 
-    sema.flushExports() catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-    };
+    try sema.flushExports();
+    try zcu.populateDeprecatedUseFromSema(&sema);
 
     // We don't need to `markDependeeOutdated`/`markPoDependeeUpToDate` here, because we already
     // marked the struct defaults as outdated at the top of this function.
@@ -1979,6 +1982,7 @@ fn analyzeNavVal(
     }
 
     try sema.flushExports();
+    try zcu.populateDeprecatedUseFromSema(&sema);
 
     if (queue_linker_work) {
         comp.link_prog_node.increaseEstimatedTotalItems(1);
@@ -2202,6 +2206,8 @@ fn analyzeNavType(
     // the pointer modifiers, i.e. alignment, linksection, addrspace.
     const modifiers = try sema.resolveNavPtrModifiers(&block, zir_decl, inst_resolved.inst, resolved_ty);
 
+    try zcu.populateDeprecatedUseFromSema(&sema);
+
     const is_const = switch (zir_decl.kind) {
         .@"comptime" => unreachable,
         .unnamed_test, .@"test", .decltest, .@"const" => true,
@@ -2365,12 +2371,14 @@ fn analyzeFuncBody(
         const zir_decl = zir.getDeclaration(inst_info.inst);
         const src_node = zir_decl.src_node;
         const lsp_doc = lsp_doc_store.getHandle(uri) orelse break :blk;
+        const compilation_id = zcu.comp.lsp_compilation_id orelse break :blk;
         lsp_doc.computed_data.lock.lockUncancelable(lsp_doc_store.io);
         defer lsp_doc.computed_data.lock.unlock(lsp_doc_store.io);
         const gop = try lsp_doc.computed_data.air.getOrPut(lsp_doc_store.allocator, src_node);
         if (gop.found_existing) gop.value_ptr.air.deinit(lsp_doc_store.allocator);
         gop.value_ptr.air = air;
         gop.value_ptr.tid = pt.tid;
+        gop.value_ptr.compilation_id = compilation_id;
         air_owned = false;
         return .{ .ies_outdated = ies_outdated };
     }
@@ -3608,6 +3616,7 @@ fn analyzeFuncBodyInner(
     }
 
     try sema.flushExports();
+    try zcu.populateDeprecatedUseFromSema(&sema);
 
     defer {
         sema.air_instructions = .empty;

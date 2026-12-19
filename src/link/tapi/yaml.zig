@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const math = std.math;
 const mem = std.mem;
 const log = std.log.scoped(.yaml);
@@ -22,7 +22,7 @@ pub const YamlError = error{
 } || ParseError || std.fmt.ParseIntError;
 
 pub const List = []Value;
-pub const Map = std.StringHashMap(Value);
+pub const Map = std.hash_map.String(Value);
 
 pub const Value = union(enum) {
     empty,

@@ -1,39 +1,96 @@
+pub const WorkspaceId = enum(u32) { _ };
+
+id: WorkspaceId,
 uri: types.URI,
-build_file_uri: ?types.URI = null,
+/// `.pending`: no activation side effects have run, so no build-file link
+/// exists. `.activated`: side effects ran; carries the committed link (null
+/// when the workspace has no `build.zig`). A link exists only under
+/// `.activated`, so `deinit` and readers project the tag instead of tracking
+/// a second flag that could disagree with it.
+state: union(enum) {
+    pending,
+    activated: ?types.URI,
+} = .pending,
 build_on_save: if (BuildOnSaveSupport.isSupportedComptime()) ?BuildOnSave else void,
 build_on_save_mode: if (BuildOnSaveSupport.isSupportedComptime()) ?enum { watch, manual } else void,
 
-pub fn init(
+/// Performs the side-effecting half of workspace setup: probe the directory
+/// for a `build.zig`, load it (or a plain handle when build-system support is
+/// compiled out), and start the workspace's preopen walk. The build file link
+/// is committed only after the walk is enqueued, so a failed activation
+/// leaves no partial link behind; the walk's URI copy is made by `enqueue`.
+/// A URI that cannot be converted to a path is treated as having no build
+/// root — only allocation failure propagates. A workspace without a
+/// `build.zig` still gets its walk. A `BldDoc` loaded here stays owned by the
+/// `DocumentStore` even when activation later fails.
+///
+/// Side effects run at most once per record: a record that already activated
+/// is a no-op, so a replayed notification neither enqueues another walk nor
+/// overwrites a committed link.
+pub fn activate(
+    workspace: *Workspace,
     server: *Server,
-    uri: types.URI,
-) error{ OutOfMemory, Canceled }!Workspace {
-    var w: Workspace = .{
-        .uri = try server.allocator.dupe(u8, uri),
-        .build_on_save = if (BuildOnSaveSupport.isSupportedComptime()) null else {},
-        .build_on_save_mode = if (BuildOnSaveSupport.isSupportedComptime()) null else {},
+) error{ OutOfMemory, Canceled }!void {
+    if (workspace.state != .pending) return;
+
+    var arena_state = std.heap.ArenaAllocator.init(server.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir_path = uri_util.toFsPath(arena, workspace.uri) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
     };
 
-    blk: {
-        var arena_state = std.heap.ArenaAllocator.init(server.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const dir_path = uri_util.toFsPath(arena, uri) catch break :blk;
-        if (try DocumentStore.buildDotZigExists(server.io, dir_path)) {
-            const bf_path = try std.fs.path.join(arena, &.{ dir_path, "build.zig" });
-            const bf_uri = try uri_util.fromPath(server.allocator, bf_path);
-            w.build_file_uri = bf_uri;
-            // Load the workspace build file's configuration directly. With the
-            // config-load triggers gated on lsp_synced, loading the build.zig
-            // handle alone no longer cascades into a config load.
-            if (DocumentStore.supports_build_system) {
-                _ = try server.document_store.getOrLoadBuildFile(bf_uri);
-            } else {
-                _ = try server.document_store.getOrLoadHandle(bf_uri);
-            }
+    // The build file link is owned here until it is committed to the
+    // record; a failed activation frees it instead of leaving a dangling
+    // or uncommitted link behind.
+    var pending_uri: ?types.URI = null;
+    errdefer if (pending_uri) |uri| server.allocator.free(uri);
+
+    if (try DocumentStore.buildDotZigExists(server.io, dir_path)) {
+        const bf_path = try std.fs.path.join(arena, &.{ dir_path, "build.zig" });
+        const bf_uri = try uri_util.fromPath(server.allocator, bf_path);
+        pending_uri = bf_uri;
+        // Load the workspace build file's configuration directly. With the
+        // config-load triggers gated on lsp_synced, loading the build.zig
+        // handle alone no longer cascades into a config load.
+        if (DocumentStore.supports_build_system) {
+            _ = try server.document_store.getOrLoadBuildFile(bf_uri);
+        } else {
+            _ = try server.document_store.getOrLoadHandle(bf_uri);
         }
     }
 
-    return w;
+    try server.preopen.enqueue(server.allocator, workspace.id, workspace.uri);
+
+    workspace.state = .{ .activated = pending_uri };
+    pending_uri = null;
+}
+
+/// The committed build-file link, or null while the record is pending or has
+/// no build root.
+pub fn buildFileUri(workspace: *const Workspace) ?types.URI {
+    return switch (workspace.state) {
+        .pending => null,
+        .activated => |bf_uri| bf_uri,
+    };
+}
+
+/// Allocates a record that owns only its copy of `uri`. Registration performs
+/// no filesystem probing and loads no build files; activation is the only
+/// side-effecting step.
+pub fn register(
+    allocator: std.mem.Allocator,
+    id: WorkspaceId,
+    uri: types.URI,
+) error{OutOfMemory}!Workspace {
+    return .{
+        .id = id,
+        .uri = try allocator.dupe(u8, uri),
+        .build_on_save = if (BuildOnSaveSupport.isSupportedComptime()) null else {},
+        .build_on_save_mode = if (BuildOnSaveSupport.isSupportedComptime()) null else {},
+    };
 }
 
 pub fn deinit(workspace: *Workspace, allocator: std.mem.Allocator) void {
@@ -41,7 +98,10 @@ pub fn deinit(workspace: *Workspace, allocator: std.mem.Allocator) void {
         if (workspace.build_on_save) |*build_on_save| build_on_save.deinit();
     }
     allocator.free(workspace.uri);
-    if (workspace.build_file_uri) |bfuri| allocator.free(bfuri);
+    switch (workspace.state) {
+        .pending => {},
+        .activated => |bf_uri| if (bf_uri) |uri| allocator.free(uri),
+    }
 }
 
 pub fn sendManualWatchUpdate(workspace: *Workspace) void {
@@ -79,7 +139,7 @@ pub fn refreshBuildOnSave(workspace: *Workspace, args: struct {
 
     if (workspace.build_on_save) |*build_on_save| {
         if (enable and !args.restart) return;
-        log.debug("stopped Build-On-Save for '{s}'", .{workspace.uri});
+        log.debug("stopped build-on-save for '{s}'", .{workspace.uri});
         build_on_save.deinit();
         workspace.build_on_save = null;
     }
@@ -111,12 +171,12 @@ pub fn refreshBuildOnSave(workspace: *Workspace, args: struct {
     }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {
-            log.err("failed to initilize Build-On-Save for '{s}': {}", .{ workspace.uri, err });
+            log.err("failed to initialize build-on-save for '{s}': {}", .{ workspace.uri, err });
             return;
         },
     };
 
-    log.info("trying to start Build-On-Save for '{s}'", .{workspace.uri});
+    log.info("starting build-on-save for '{s}'", .{workspace.uri});
 }
 
 const Workspace = @This();

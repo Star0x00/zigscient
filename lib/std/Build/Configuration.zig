@@ -4,7 +4,7 @@ const std = @import("../std.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const max_u32 = std.math.maxInt(u32);
 const native_endian = builtin.target.cpu.arch.endian();
 
@@ -1873,7 +1873,8 @@ pub const Module = struct {
         link_libc: DefaultingBool,
         link_libcpp: DefaultingBool,
         no_builtin: DefaultingBool,
-        _: u16 = 0,
+        allow_deprecated: DefaultingBool,
+        _: u14 = 0,
     };
 
     pub const IncludeDir = union(enum(u3)) {

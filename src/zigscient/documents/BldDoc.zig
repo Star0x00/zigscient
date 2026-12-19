@@ -70,13 +70,46 @@ pub const CompileStep = struct {
     };
 };
 
+/// Identifies one `Compilation` incarnation for a `Build` slot. A slot survives
+/// a redo; its compilation does not. IDs are allocated from a process-wide
+/// monotonic counter and are never reused, so a cache entry tagged with an old
+/// ID can never be mistaken for a result of the current compilation.
+pub const CompilationId = struct {
+    raw: u64,
+
+    pub const zero: CompilationId = .{ .raw = 0 };
+
+    var next_raw: std.atomic.Value(u64) = .init(1);
+
+    pub fn next() CompilationId {
+        return .{ .raw = next_raw.fetchAdd(1, .monotonic) };
+    }
+
+    pub fn eql(a: CompilationId, b: CompilationId) bool {
+        return a.raw == b.raw;
+    }
+};
+
 pub const Build = struct {
     mutex: std.Io.Mutex = .init,
     arena_instance: std.heap.ArenaAllocator = undefined,
     state: ?*CompilationState = null,
     compilation: ?*Compilation = null,
+    /// Generation of `compilation`. Advanced before every new compilation and
+    /// when the current one is destroyed.
+    compilation_id: CompilationId = .zero,
     args: []const []const u8 = undefined,
     has_completed_once: bool = false,
+
+    /// Returns the attached compilation only when it belongs to the slot's
+    /// current generation. A redo advances `compilation_id` before the old
+    /// compilation is replaced, so a stale attachment is a miss.
+    pub fn currentCompilation(self: *const Build) ?*Compilation {
+        const comp = self.compilation orelse return null;
+        const id = comp.lsp_compilation_id orelse return null;
+        if (!id.eql(self.compilation_id)) return null;
+        return comp;
+    }
 };
 
 const LoaderState = enum {
@@ -128,10 +161,10 @@ pub fn triggerMakerRun(self: *BldDoc, ds: *DocumentStore) std.Io.Cancelable!void
     self.runMaker(ds) catch |err| switch (err) {
         error.Canceled => |e| return e,
         error.RootId0TestStepNotExplicitlySelected => {
-            log.warn("Skipped extracting compile step info: {q} : compile step index 0 is a test and not explicitly selected with '// $ls root_id 0'", .{self.flat_uri});
+            log.warn("Skipped extracting compile step info for {q}: compile step index 0 is a test and not explicitly selected with '// $ls root_id 0'", .{self.flat_uri});
         },
         else => |e| {
-            log.err("Failed to extract full compile steps info for {q} : {t}", .{ self.flat_uri, e });
+            log.err("Failed to extract full compile steps info for {q}: {t}", .{ self.flat_uri, e });
         },
     };
 }
@@ -250,6 +283,7 @@ pub fn runMaker(build_file: *BldDoc, ds: *DocumentStore) !void {
 
         if (cs.args) |prev_args| {
             for (prev_args) |prev_arg| ds.allocator.free(prev_arg);
+            ds.allocator.free(prev_args);
         }
         var new_args: std.ArrayList([]const u8) = .empty;
         errdefer {
@@ -272,8 +306,8 @@ pub fn runMaker(build_file: *BldDoc, ds: *DocumentStore) !void {
 
     config.roots.maker_run_state = .success;
 
-    for (ds.workspaces.items) |wrkspc_item| {
-        if (std.mem.eql(u8, build_file.flat_uri, wrkspc_item.build_file_uri orelse continue)) {
+    for (ds.workspaces.values()) |wrkspc_item| {
+        if (std.mem.eql(u8, build_file.flat_uri, wrkspc_item.buildFileUri() orelse continue)) {
             ds.wait_group.async(ds.io, BldDoc.triggerRedoCompilation, .{ build_file, ds });
             break;
         }
@@ -296,8 +330,9 @@ fn redoCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
 fn destroyCompilation(self: *BldDoc, ds: *DocumentStore, do_retain_capacity: bool) void {
     self.build.mutex.lockUncancelable(ds.io);
     defer self.build.mutex.unlock(ds.io);
+    self.build.compilation_id = CompilationId.next();
     if (self.build.compilation) |comp| {
-        log.info("Destroying the Compilation for {q}", .{self.flat_uri});
+        log.info("Destroying the compilation for {q}", .{self.flat_uri});
         comp.destroy();
     }
     if (self.build.state) |state| {
@@ -323,7 +358,7 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
     var cleanup: bool = false;
     defer if (cleanup) {
         self.destroyCompilation(ds, false);
-        log.err("Failed to create a compilation for: {s}", .{self.flat_uri});
+        log.err("failed to create a compilation for {s}", .{self.flat_uri});
     };
 
     const arena = self.build.arena_instance.allocator();
@@ -352,7 +387,7 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
     });
     self.build.args = try args_dups.toOwnedSlice(arena);
 
-    log.info("Creating a Compilation for: {s}\n{s}", .{ self.flat_uri, try std.json.Stringify.valueAlloc(arena, self.build.args, .{}) });
+    log.info("Creating a compilation for {s}\n{s}", .{ self.flat_uri, try std.json.Stringify.valueAlloc(arena, self.build.args, .{}) });
 
     self.build.state = try arena.create(CompilationState);
     const cs_ptr = self.build.state.?;
@@ -393,6 +428,8 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
             log.err("initCompilation: unknown cmd: {s}", .{cmd});
             return;
         };
+    const compilation_id = CompilationId.next();
+    self.build.compilation_id = compilation_id;
     buildOutputType(
         gpa,
         arena,
@@ -403,6 +440,7 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
         self.build.state.?,
         ds,
         &self.build,
+        compilation_id,
     ) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => |e| return e,
         else => cleanup = true,

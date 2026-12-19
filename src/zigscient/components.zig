@@ -4,9 +4,12 @@ pub const cli = @import("server/cli.zig");
 pub const Logger = @import("server/Logger.zig");
 
 pub const Asta = @import("analysis/Asta.zig");
+pub const Aira = @import("analysis/Aira.zig");
 pub const BuildOptions = @import("documents/BuildOptions.zig");
 pub const Settings = @import("settings/Default.zig");
 pub const Server = @import("server/Server.zig");
+pub const Preopen = @import("server/Preopen.zig");
+pub const WorkspaceStore = @import("server/WorkspaceStore.zig");
 pub const capabilities = @import("server/capabilities.zig");
 pub const FeatureContext = @import("features/FeatureContext.zig");
 pub const documents = @import("server/documents.zig");

@@ -5,7 +5,7 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const ArrayList = std.ArrayList;
 const StringIndexAdapter = std.hash_map.StringIndexAdapter;
 const StringIndexContext = std.hash_map.StringIndexContext;
@@ -8869,7 +8869,7 @@ fn ptrCast(
 
         var buf: [2]Ast.Node.Index = undefined;
         const args = tree.builtinCallParams(&buf, node).?;
-        std.debug.assert(args.len <= 2);
+        assert(args.len <= 2);
 
         if (args.len == 0) break; // 0 args
 
@@ -8896,7 +8896,7 @@ fn ptrCast(
 
             node = args[0];
         } else {
-            std.debug.assert(args.len == 2);
+            assert(args.len == 2);
             if (info.param_count != 2) break;
 
             switch (info.tag) {
@@ -9511,6 +9511,11 @@ fn builtinCall(
         .const_cast,
         .volatile_cast,
         => return ptrCast(gz, scope, ri, node),
+
+        .deprecated => {
+            _ = try gz.addExtendedNodeSmall(.deprecated, node, 0);
+            return expr(gz, scope, ri, params[0]);
+        },
 
         // zig fmt: off
         .has_decl  => return hasDeclOrField(gz, scope, ri, node, params[0], params[1], .has_decl),

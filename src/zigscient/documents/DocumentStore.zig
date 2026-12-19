@@ -15,7 +15,7 @@ const BuildSystemConfig = @import("../build_system_support/protocol.zig").BuildS
 const tracy = @import("tracy");
 const DocumentScope = @import("../analysis/DocumentScope.zig");
 const DiagnosticsCollection = @import("DiagnosticsCollection.zig");
-const Server = @import("../server/Server.zig");
+const WorkspaceStore = @import("../server/WorkspaceStore.zig");
 pub const Handle = @import("ZigDoc.zig");
 pub const BldDoc = @import("BldDoc.zig");
 /// window/workDoneProgress Notification Data
@@ -29,7 +29,7 @@ const DocumentStore = @This();
 
 io: std.Io,
 allocator: std.mem.Allocator,
-workspaces: *std.ArrayList(Server.Workspace),
+workspaces: *WorkspaceStore,
 /// the DocumentStore assumes that `settings` is not modified while calling one of its functions.
 settings: ResolvedSettings,
 mutex: std.Io.Mutex = .init,
@@ -47,6 +47,13 @@ handles: std.array_hash_map.String(*Handle) = .empty,
 /// Handles removed from `handles` that may still be referenced by an in-flight
 /// `wait_group` task. They are freed in `deinit`; see `refreshDocumentFromFileSystem`.
 retired_handles: std.ArrayList(*Handle) = .empty,
+/// In-flight lazy loads, keyed by uri. `getOrLoadHandle` claims a load or joins
+/// an existing one; the loader publishes the handle and removes this entry
+/// under the store mutex. Keys and cells are owned by the store.
+loads: std.StringHashMapUnmanaged(*InFlightLoad) = .empty,
+/// Test-only observation hooks; production code checks `builtin.is_test`
+/// before reading any of these.
+test_hooks: TestHooks = .{},
 build_files: if (supports_build_system) std.array_hash_map.String(*BldDoc) else void = if (supports_build_system) .empty else {},
 diagnostics_collection: *DiagnosticsCollection,
 transport: ?*lsp.Transport = null,
@@ -84,6 +91,43 @@ const ProgressNotificationIndex = enum {
 pub const Uri = []const u8;
 
 pub const supports_build_system = std.process.can_spawn;
+
+/// A lazy load that one thread owns and other callers may wait on.
+const InFlightLoad = struct {
+    event: std.Io.Event = .unset,
+    /// Number of threads waiting on `event`. Guarded by the store mutex.
+    waiters: usize = 0,
+    /// Set by the loader when the entry leaves `loads`, under the store mutex.
+    /// The loader or the last waiter frees the cell.
+    done: bool = false,
+};
+
+/// Comptime-gated test observation hooks for document and build-file loads.
+pub const TestHooks = if (builtin.is_test) struct {
+    /// Successful non-synced parses performed by `createAndStoreDocument`.
+    parse_count: std.atomic.Value(usize) = .init(0),
+    /// Set when a load owner has claimed its in-flight entry and is about to
+    /// wait on `load_gate`.
+    load_started: ?*std.Io.Event = null,
+    /// When set, the load owner waits on this event before reading the file
+    /// and then clears the hook, so a later retry/load is not gated. A test
+    /// holds it to keep a load in flight while another caller joins.
+    load_gate: ?*std.Io.Event = null,
+    /// Set when another caller joins an existing in-flight load.
+    waiter_joined: ?*std.Io.Event = null,
+    /// Set after `getOrLoadBuildFile` constructed a new `BldDoc` outside the
+    /// store lock and before inserting it.
+    build_constructed: ?*std.Io.Event = null,
+    /// When set, a constructing loader clears this hook, signals
+    /// `build_constructed`, and waits on the event before inserting, so a test
+    /// can let a second loader insert first.
+    build_construct_gate: ?*std.Io.Event = null,
+    /// Count of `invalidateBuildFileWorker` entries.
+    config_worker_starts: std.atomic.Value(usize) = .init(0),
+    /// When true, `invalidateBuildFileWorker` records its start and returns
+    /// before loading a configuration.
+    config_worker_stop: bool = false,
+} else struct {};
 
 // TODO this shouldn't be a thing -- just take a pointer to the Server's settings
 pub const ResolvedSettings = struct {
@@ -130,6 +174,19 @@ pub fn deinit(self: *DocumentStore) void {
     }
     self.retired_handles.deinit(self.allocator);
 
+    // Loads are normally gone once the groups above are cancelled; a raw
+    // thread outside the groups may still have left one behind. Teardown runs
+    // only when no lane can reach the store, so nobody is waiting any more.
+    var loads_it = self.loads.iterator();
+    while (loads_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const load = entry.value_ptr.*;
+        load.event.set(self.io);
+        self.allocator.free(key);
+        self.allocator.destroy(load);
+    }
+    self.loads.deinit(self.allocator);
+
     if (supports_build_system) {
         for (self.build_files.values()) |build_file| {
             build_file.deinit(self.allocator);
@@ -171,14 +228,22 @@ pub fn snapshotHandles(self: *DocumentStore, allocator: std.mem.Allocator) error
     return result;
 }
 
-/// Reads a document's file from disk through the store's `io`, limited to
+/// A document read from disk together with its modification time, obtained
+/// from the same open file.
+pub const ReadFileWithStat = struct {
+    text: [:0]u8,
+    mtime: std.Io.Timestamp,
+};
+
+/// Reads a document's file and stats it through one open, limited to
 /// `std.zig.max_src_size`. Returns `null` (after logging) when the uri does not
-/// convert to an absolute fs path or the read fails; `error.Canceled` and
-/// `error.OutOfMemory` propagate. Touches no store maps, so it takes no lock;
-/// `settings` must not be concurrently modified (see the field comment). Under
-/// wasm without libc the path is matched against the process preopens instead
-/// of the cwd. Single caller outside this file: `features/completions.zig`.
-pub fn readFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!?[:0]u8 {
+/// convert to an absolute fs path or the open/read fails; a failed stat is
+/// logged and falls back to the current time. `error.Canceled` and
+/// `error.OutOfMemory` propagate. Touches no store maps, so it takes no
+/// lock; `settings` must not be concurrently modified (see the field comment).
+/// Under wasm without libc the path is matched against the process preopens
+/// instead of the cwd.
+pub fn readFileWithStat(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!?ReadFileWithStat {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
@@ -208,36 +273,176 @@ pub fn readFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!?
         break :blk .{ std.Io.Dir.cwd(), file_path };
     };
 
-    return dir.readFileAllocOptions(
-        self.io,
-        sub_path,
-        self.allocator,
-        .limited(std.zig.max_src_size),
-        .of(u8),
-        0,
-    ) catch |err| switch (err) {
-        error.Canceled, error.OutOfMemory => |e| return e,
+    const file = dir.openFile(self.io, sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
         else => {
             log.err("failed to read document '{s}': {}", .{ file_path, err });
             return null;
         },
     };
+    defer file.close(self.io);
+
+    const mtime: std.Io.Timestamp = blk: {
+        const stat = file.stat(self.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                log.warn("failed to stat document '{s}': {}", .{ file_path, err });
+                break :blk .now(self.io, .real);
+            },
+        };
+        break :blk stat.mtime;
+    };
+
+    var file_reader = file.reader(self.io, &.{});
+    const text = file_reader.interface.allocRemainingAlignedSentinel(
+        self.allocator,
+        .limited(std.zig.max_src_size),
+        .of(u8),
+        0,
+    ) catch |err| switch (err) {
+        error.ReadFailed => {
+            const read_err = file_reader.err.?;
+            if (read_err == error.Canceled) return error.Canceled;
+            log.err("failed to read document '{s}': {}", .{ file_path, read_err });
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => {
+            log.err("failed to read document '{s}': {}", .{ file_path, err });
+            return null;
+        },
+    };
+
+    return .{ .text = text, .mtime = mtime };
 }
 
-/// Returns a handle to the given document
-/// Will load the document from disk if it hasn't been already
-/// **Thread safe** the store mutex is taken by the lookup (`getHandle`) and,
-/// on a miss, exclusively by `createAndStoreDocument`, which serializes the
-/// insertion — two concurrent loads of the same uri both read from disk, but
-/// only one handle wins.
+/// Reads a document's file from disk through the store's `io`, limited to
+/// `std.zig.max_src_size`. Returns `null` (after logging) when the uri does not
+/// convert to an absolute fs path or the read fails; `error.Canceled` and
+/// `error.OutOfMemory` propagate. Touches no store maps, so it takes no lock;
+/// `settings` must not be concurrently modified (see the field comment). Under
+/// wasm without libc the path is matched against the process preopens instead
+/// of the cwd. Single caller outside this file: `features/completions.zig`.
+pub fn readFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!?[:0]u8 {
+    const loaded = try self.readFileWithStat(uri) orelse return null;
+    return loaded.text;
+}
+
+/// Returns a handle to the given document, loading it from disk if it has not
+/// been materialized yet.
+/// **Thread safe** `getHandle` is a lock-only lookup; on a miss the caller
+/// claims the URI's in-flight load or joins one already running, so concurrent
+/// loads of one URI converge on a single parse and handle. Waiters wait on the
+/// load's event and re-check the map.
 /// This function does not protect against data races from modifying the Handle
 pub fn getOrLoadHandle(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!?*Handle {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    if (self.getHandle(uri)) |handle| return handle;
-    const file_contents = try self.readFile(uri) orelse return null;
-    return try self.createAndStoreDocument(uri, file_contents, false);
+    while (true) {
+        const claim = try self.claimLoad(uri);
+        switch (claim) {
+            .materialized => |handle| return handle,
+            .joined => |load| {
+                load.event.wait(self.io) catch |err| switch (err) {
+                    error.Canceled => {
+                        _ = self.releaseWaiter(uri, load, false);
+                        return error.Canceled;
+                    },
+                };
+                if (self.releaseWaiter(uri, load, true)) |handle| return handle;
+                // The owner failed or was cancelled without publishing a
+                // handle; try again (which may claim a fresh load).
+            },
+            .owner => |load| return self.loadOwned(uri, load),
+        }
+    }
+}
+
+const LoadClaim = union(enum) {
+    materialized: *Handle,
+    joined: *InFlightLoad,
+    owner: *InFlightLoad,
+};
+
+/// Under the store mutex: returns an existing handle, joins an in-flight load,
+/// or claims ownership of a new load for `uri`. Joining increments the load's
+/// waiter count while still holding the mutex, so the owner cannot free the
+/// cell before the waiter is registered.
+fn claimLoad(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!LoadClaim {
+    try self.mutex.lock(self.io);
+    defer self.mutex.unlock(self.io);
+
+    if (self.handles.get(uri)) |handle| return .{ .materialized = handle };
+    if (self.loads.get(uri)) |load| {
+        load.waiters += 1;
+        if (builtin.is_test) {
+            if (self.test_hooks.waiter_joined) |event| event.set(self.io);
+        }
+        return .{ .joined = load };
+    }
+
+    const load = try self.allocator.create(InFlightLoad);
+    errdefer self.allocator.destroy(load);
+    load.* = .{};
+
+    const key = try self.allocator.dupe(u8, uri);
+    errdefer self.allocator.free(key);
+
+    try self.loads.put(self.allocator, key, load);
+    return .{ .owner = load };
+}
+
+/// Finishes a wait on `load`: decrements the waiter count and frees the cell if
+/// the owner is done and this was the last waiter. When `read_map` is true, the
+/// handle lookup happens under the same mutex acquisition, so the waiter sees
+/// whatever the owner published before signaling.
+fn releaseWaiter(self: *DocumentStore, uri: Uri, load: *InFlightLoad, comptime read_map: bool) ?*Handle {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
+    load.waiters -= 1;
+    const destroy_load = load.done and load.waiters == 0;
+    const handle = if (read_map) self.handles.get(uri) else null;
+    if (destroy_load) self.allocator.destroy(load);
+    return handle;
+}
+
+/// Runs a claimed load. The loader is the only thread that reads and parses
+/// `uri`; the cleanup below always removes the in-flight entry and wakes
+/// waiters, including on cancellation, OOM, and read failure.
+fn loadOwned(self: *DocumentStore, uri: Uri, load: *InFlightLoad) error{ Canceled, OutOfMemory }!?*Handle {
+    const tracy_zone = tracy.trace(@src());
+    defer tracy_zone.end();
+
+    // Registered before the first fallible/cancelable step so cancellation,
+    // read failure, or OOM still removes the entry and wakes every waiter.
+    defer {
+        // Publish + cleanup happen under the store mutex: waiters wake and
+        // re-check `handles` under the same lock, so they either see the
+        // published handle or retry.
+        self.mutex.lockUncancelable(self.io);
+        const removed = self.loads.fetchRemove(uri);
+        std.debug.assert(removed != null and removed.?.value == load);
+        if (removed) |kv| self.allocator.free(kv.key);
+        load.done = true;
+        load.event.set(self.io);
+        if (load.waiters == 0) self.allocator.destroy(load);
+        self.mutex.unlock(self.io);
+    }
+
+    if (builtin.is_test) {
+        if (self.test_hooks.load_started) |event| event.set(self.io);
+        if (self.test_hooks.load_gate) |gate| {
+            self.test_hooks.load_gate = null;
+            try gate.wait(self.io);
+        }
+    }
+
+    const loaded = try self.readFileWithStat(uri) orelse return null;
+    const closest_build_file_uri = self.findClosestBuildFileUri(uri);
+    defer if (closest_build_file_uri) |cbfuri| self.allocator.free(cbfuri);
+    return try self.createAndStoreDocument(uri, loaded.text, false, loaded.mtime, closest_build_file_uri);
 }
 
 /// **Thread safe** takes a shared lock
@@ -269,9 +474,13 @@ pub fn snapshotBuildFileUris(self: *DocumentStore, allocator: std.mem.Allocator)
     return result;
 }
 
-/// Returns the loaded build file for `uri`, creating it on first use (and
-/// queueing an invalidation so its configuration gets loaded); concurrent
-/// first-loads coalesce on the map entry under the lock.
+/// Returns the loaded build file for `uri`, creating it on first use.
+/// Construction, including loading the sibling `zls.build.json` and resolving
+/// its paths, happens outside the store lock; the lock only guards the map
+/// lookup and insertion. If another loader inserted an entry first, the loser
+/// is deinitialized and the existing build file returned. The map key is the
+/// inserted build's `flat_uri`; a loser frees its own copy. A newly inserted
+/// build file queues a configuration load after unlocking.
 /// invalidates any pointers into `DocumentStore.build_files`
 /// **Thread safe** takes an exclusive lock
 /// This function does not protect against data races from modifying the BldDoc
@@ -280,21 +489,39 @@ pub fn getOrLoadBuildFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOf
 
     if (self.getBuildFile(uri)) |build_file| return build_file;
 
-    const new_build_file: *BldDoc = blk: {
+    const new_build_file: *BldDoc = try self.allocator.create(BldDoc);
+    errdefer self.allocator.destroy(new_build_file);
+    new_build_file.* = try self.createBuildFile(uri);
+    errdefer new_build_file.deinit(self.allocator);
+
+    // A test can hold one loader after construction and before insertion so a
+    // second loader inserts first and exercises the loser path.
+    if (builtin.is_test) {
+        const gate = self.test_hooks.build_construct_gate;
+        self.test_hooks.build_construct_gate = null;
+        if (self.test_hooks.build_constructed) |event| event.set(self.io);
+        if (gate) |g| try g.wait(self.io);
+    }
+
+    var existing: ?*BldDoc = null;
+    const inserted = blk: {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
-        const gop = try self.build_files.getOrPut(self.allocator, uri);
-        if (gop.found_existing) return gop.value_ptr.*;
-        errdefer self.build_files.swapRemoveAt(gop.index);
-
-        gop.value_ptr.* = try self.allocator.create(BldDoc);
-        errdefer self.allocator.destroy(gop.value_ptr.*);
-
-        gop.value_ptr.*.* = try self.createBuildFile(uri);
-        gop.key_ptr.* = gop.value_ptr.*.flat_uri;
-        break :blk gop.value_ptr.*;
+        const gop = try self.build_files.getOrPut(self.allocator, new_build_file.flat_uri);
+        if (gop.found_existing) {
+            existing = gop.value_ptr.*;
+            break :blk false;
+        }
+        gop.value_ptr.* = new_build_file;
+        break :blk true;
     };
+
+    if (!inserted) {
+        new_build_file.deinit(self.allocator);
+        self.allocator.destroy(new_build_file);
+        return existing.?;
+    }
 
     // this code path is only reached when the build file is new
 
@@ -313,12 +540,15 @@ pub fn openLspSyncedDocument(self: *DocumentStore, uri: Uri, text: []const u8) e
 
     if (self.getHandle(uri)) |handle| {
         if (handle.isLspSynced()) {
-            log.warn("Document already open: {s}", .{uri});
+            log.warn("document already open: {s}", .{uri});
         }
     }
 
+    const closest_build_file_uri = self.findClosestBuildFileUri(uri);
+    defer if (closest_build_file_uri) |cbfuri| self.allocator.free(cbfuri);
+
     const duped_text = try self.allocator.dupeSentinel(u8, text, 0);
-    _ = try self.createAndStoreDocument(uri, duped_text, true);
+    _ = try self.createAndStoreDocument(uri, duped_text, true, null, closest_build_file_uri);
 }
 
 /// Closes a document that has been synced over the LSP protocol (`textDocument/didClose`).
@@ -330,11 +560,11 @@ pub fn closeLspSyncedDocument(self: *DocumentStore, uri: Uri) void {
     defer tracy_zone.end();
 
     const kv = self.handles.fetchSwapRemove(uri) orelse {
-        log.warn("Document not found: {s}", .{uri});
+        log.warn("document not found: {s}", .{uri});
         return;
     };
     if (!kv.value.isLspSynced()) {
-        log.warn("Document already closed: {s}", .{uri});
+        log.warn("document already closed: {s}", .{uri});
     }
 
     self.allocator.free(kv.key);
@@ -353,17 +583,29 @@ pub fn refreshLspSyncedDocument(self: *DocumentStore, uri: Uri, new_text: [:0]co
 
     if (self.handles.get(uri)) |old_handle| {
         if (!old_handle.isLspSynced()) {
-            log.warn("Document modified without being opened: {s}", .{uri});
+            log.warn("document modified without being opened: {s}", .{uri});
         }
     } else {
-        log.warn("Document modified without being opened: {s}", .{uri});
+        log.warn("document modified without being opened: {s}", .{uri});
     }
 
-    _ = try self.createAndStoreDocument(uri, new_text, true);
+    const closest_build_file_uri = self.findClosestBuildFileUri(uri);
+    defer if (closest_build_file_uri) |cbfuri| self.allocator.free(cbfuri);
+
+    _ = try self.createAndStoreDocument(uri, new_text, true, null, closest_build_file_uri);
 }
 
-/// Refreshes a document from the file system, unless said document is synced over the LSP protocol.
-/// **Thread safe** takes the store mutex; `handles` is only accessed under the mutex.
+/// Refreshes a document from the file system, unless said document is synced
+/// over the LSP protocol. Never creates a handle for a file that is not already
+/// present: new files are `didOpen`/preopen's job, not the watcher's.
+///
+/// For an existing non-synced handle, the file is read, statted, and parsed
+/// into temporary state outside the locks. Under the store mutex the handle is
+/// re-checked (retired/replaced/became synced aborts the refresh) and its
+/// source/AST/mtime are swapped in place, preserving URI identity, map entry,
+/// and build association. AST-derived caches and computed data are cleared, and
+/// the old state is destroyed only after the swap.
+/// **Thread safe**
 pub fn refreshDocumentFromFileSystem(self: *DocumentStore, uri: Uri, should_delete: bool) error{ Canceled, OutOfMemory }!bool {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
@@ -389,14 +631,48 @@ pub fn refreshDocumentFromFileSystem(self: *DocumentStore, uri: Uri, should_dele
         return true;
     }
 
-    // Advisory check: the handle may appear or disappear while the file is
-    // read below. `createAndStoreDocument` re-checks under the mutex.
-    if (self.getHandle(uri)) |handle| {
-        if (handle.isLspSynced()) return false;
-    } else return false;
-    const file_contents = try self.readFile(uri) orelse return false;
-    _ = try self.createAndStoreDocument(uri, file_contents, false);
+    // Advisory check: the handle may be removed or become synced while the
+    // file is read and parsed below; the swap re-checks under the mutex.
+    const existing = self.getHandle(uri) orelse return false;
+    if (existing.isLspSynced()) return false;
 
+    const loaded = try self.readFileWithStat(uri) orelse return false;
+
+    var new_handle = Handle.init(self, uri, loaded.text, false) catch |err| {
+        self.allocator.free(loaded.text);
+        return err;
+    };
+    var new_handle_owned = true;
+    defer if (new_handle_owned) new_handle.deinit();
+
+    // Lock order is computed_data -> impl -> store: compiler cache writers take
+    // computed_data alone, and handle readers take impl before asking the store
+    // for another handle or build file.
+    var replaced: Handle.ReplacedContent = undefined;
+    {
+        existing.computed_data.lock.lockUncancelable(self.io);
+        defer existing.computed_data.lock.unlock(self.io);
+
+        existing.impl.lock.lockUncancelable(self.io);
+        defer existing.impl.lock.unlock(self.io);
+
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        // The handle may have been retired or replaced while the file was
+        // read. If the client opened it, its buffer wins and is not touched.
+        const handle = self.handles.get(uri) orelse return false;
+        if (handle != existing) return false;
+        if (handle.isLspSynced()) return false;
+
+        new_handle_owned = false;
+        replaced = handle.replaceParsedContent(new_handle.ast, new_handle.tree, loaded.mtime);
+        handle.computed_data.clear(self.allocator);
+    }
+
+    // Deinit the old tree and its caches only after the new state is published
+    // and the locks are released.
+    replaced.deinit(self.allocator);
     return true;
 }
 
@@ -562,6 +838,10 @@ pub fn notifyProgressEnd(
 /// blocked, re-runs the build file's root-comment handle and asks the client
 /// to refresh semantic tokens and inlay hints.
 fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.Cancelable!void {
+    if (builtin.is_test) {
+        _ = self.test_hooks.config_worker_starts.fetchAdd(1, .monotonic);
+        if (self.test_hooks.config_worker_stop) return;
+    }
     {
         try build_file.configuration.mutex.lock(self.io);
         defer build_file.configuration.mutex.unlock(self.io);
@@ -636,7 +916,7 @@ fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.C
 
     blk: {
         const bf_handle = (self.getOrLoadHandle(build_file.flat_uri) catch break :blk) orelse {
-            log.err("Failed to getHandle for: '{s}'", .{build_file.flat_uri});
+            log.err("failed to get handle for '{s}'", .{build_file.flat_uri});
             break :blk;
         };
         bf_handle.handleRootIdComment(self, true) catch |err| switch (err) {
@@ -869,7 +1149,7 @@ fn loadBuildConfiguration(
 
     const serialized = c: {
         var file = std.Io.Dir.openFile(.cwd(), io, path, .{}) catch |err| {
-            log.err("Failed to open configuration file {q} : {t}", .{ path, err });
+            log.err("Failed to open configuration file {q}: {t}", .{ path, err });
             return err;
         };
         defer file.close(self.io);
@@ -1049,6 +1329,16 @@ fn triggerGetOrLoadBuildFile(self: *DocumentStore, uri: Uri) std.Io.Cancelable!v
     };
 }
 
+/// Nearest `build.zig` uri for a document handle, or `null` for build files,
+/// builtins, and std files. Caller owns the returned memory. Runs outside the
+/// store lock so the filesystem walk does not hold up map access.
+fn findClosestBuildFileUri(self: *DocumentStore, uri: Uri) ?Uri {
+    if (isBuildFile(uri) or isBuiltinFile(uri) or isInStd(uri)) return null;
+    const old_cancel_protect = self.io.swapCancelProtection(.blocked);
+    defer _ = self.io.swapCancelProtection(old_cancel_protect);
+    return findBuildZig(self.io, self.allocator, uri) catch null;
+}
+
 /// Walks from the uri's directory up to the filesystem root and returns the
 /// uri of the first `build.zig` found, or `null` when there is none. Used to
 /// record `Handle.closest_build_file_uri` when a document is created.
@@ -1123,9 +1413,8 @@ pub fn collectPotentialBuildFiles(self: *DocumentStore, uri: Uri) error{ Cancele
 /// `flat_uri`, initializes the build arena, and opportunistically loads the
 /// sibling `zls.build.json` — a missing file is fine, other load errors are
 /// logged and ignored — picking up `roots_index` and resolving
-/// `relative_builtin_path` against the build file's directory. Called under
-/// `getOrLoadBuildFile`'s exclusive store lock; the caller owns the returned
-/// value.
+/// `relative_builtin_path` against the build file's directory. Runs outside
+/// the store lock; the caller owns the returned value.
 fn createBuildFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!BldDoc {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
@@ -1233,17 +1522,22 @@ fn uriInImports(
 /// Parses and initializes the handle outside the lock (with cancellation
 /// blocked), then inserts or replaces it in `handles` under the exclusive
 /// lock; for lsp-synced replaces the old handle's associated build file and
-/// computed data move to the new one. Also records the file's mtime (falling
-/// back to now) and, for lsp-synced documents only, queues a build-config load
-/// on the `wait_group`: the closest build file for regular documents, the build
-/// file itself for `build.zig` documents. A non-synced (lazily loaded) document
-/// records `closest_build_file_uri` but never triggers a config load.
+/// computed data move to the new one. `closest_build_file_uri` is borrowed for
+/// the call; the stored handle owns a copy. `mtime` is the file's stat time
+/// from `readFileWithStat` when the caller already read the file; when null it
+/// is probed from the file (falling back to now). Build-config loads are
+/// queued on the `wait_group` after releasing the lock, for lsp-synced
+/// documents only: the closest build file for regular documents, the build
+/// file itself for `build.zig` documents. A non-synced (lazily loaded)
+/// document records `closest_build_file_uri` but never triggers a config load.
 /// **Thread safe** takes an exclusive lock
 fn createAndStoreDocument(
     self: *DocumentStore,
     uri: Uri,
     text: [:0]const u8,
     lsp_synced: bool,
+    mtime: ?std.Io.Timestamp,
+    closest_build_file_uri: ?Uri,
 ) error{ Canceled, OutOfMemory }!*Handle {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
@@ -1257,7 +1551,15 @@ fn createAndStoreDocument(
     };
     errdefer new_handle.deinit();
 
-    new_handle.mtime = stat: {
+    if (closest_build_file_uri) |cbfuri| {
+        new_handle.closest_build_file_uri = try self.allocator.dupe(u8, cbfuri);
+    }
+
+    if (builtin.is_test and !lsp_synced) {
+        _ = self.test_hooks.parse_count.fetchAdd(1, .monotonic);
+    }
+
+    new_handle.mtime = mtime orelse stat: {
         const now: std.Io.Timestamp = .now(self.io, .real);
         const file_path = URI.toFsPath(self.allocator, uri) catch break :stat now;
         defer self.allocator.free(file_path);
@@ -1274,63 +1576,65 @@ fn createAndStoreDocument(
         break :stat stat.mtime;
     };
 
-    try self.mutex.lock(self.io);
-    defer self.mutex.unlock(self.io);
+    const triggers_build_file_itself = isBuildFile(uri) and !isInStd(uri);
 
-    const gop = try self.handles.getOrPut(self.allocator, uri);
-    errdefer if (!gop.found_existing) std.debug.assert(self.handles.swapRemove(uri));
+    var stored_handle: *Handle = undefined;
+    var trigger_closest_build_file_uri: ?Uri = null;
+    var trigger_build_file_uri: ?Uri = null;
+    {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
 
-    // Record the nearest build.zig for every handle (cheap stat walk, consumed
-    // passively by import resolution / diagnostics / completions via getBuildFile,
-    // which never triggers a load). The config-load triggers below are gated on
-    // lsp_synced, so a non-synced handle never drags a build config in.
-    if (!isBuildFile(uri) and !isBuiltinFile(uri) and !isInStd(uri)) {
-        new_handle.closest_build_file_uri = findBuildZig(self.io, self.allocator, uri) catch null;
-    }
+        const gop = try self.handles.getOrPut(self.allocator, uri);
+        errdefer if (!gop.found_existing) std.debug.assert(self.handles.swapRemove(uri));
 
-    if (gop.found_existing) {
-        if (lsp_synced) {
-            new_handle.impl.associated_build_file = gop.value_ptr.*.impl.associated_build_file;
-            gop.value_ptr.*.impl.associated_build_file = .init;
-            new_handle.computed_data = gop.value_ptr.*.computed_data;
-            gop.value_ptr.*.computed_data = .{};
-            new_handle.uri = gop.key_ptr.*;
-            gop.value_ptr.*.deinit();
-            gop.value_ptr.*.* = new_handle;
+        if (gop.found_existing) {
+            if (lsp_synced) {
+                new_handle.impl.associated_build_file = gop.value_ptr.*.impl.associated_build_file;
+                gop.value_ptr.*.impl.associated_build_file = .init;
+                new_handle.computed_data = gop.value_ptr.*.computed_data;
+                gop.value_ptr.*.computed_data = .{};
+                new_handle.uri = gop.key_ptr.*;
+                gop.value_ptr.*.deinit();
+                gop.value_ptr.*.* = new_handle;
+            } else {
+                // A client-open buffer won while this lazy load was reading;
+                // keep the open handle and discard the stale parse.
+                new_handle.deinit();
+            }
         } else {
-            // TODO prevent concurrent `createAndStoreDocument` invocations from racing each other
-            new_handle.deinit();
+            gop.key_ptr.* = try self.allocator.dupe(u8, uri);
+            errdefer self.allocator.free(gop.key_ptr.*);
+
+            gop.value_ptr.* = try self.allocator.create(Handle);
+            errdefer self.allocator.destroy(gop.value_ptr.*);
+
+            new_handle.uri = gop.key_ptr.*;
+            gop.value_ptr.*.* = new_handle;
         }
-    } else {
-        gop.key_ptr.* = try self.allocator.dupe(u8, uri);
-        errdefer self.allocator.free(gop.key_ptr.*);
 
-        gop.value_ptr.* = try self.allocator.create(Handle);
-        errdefer self.allocator.destroy(gop.value_ptr.*);
-
-        new_handle.uri = gop.key_ptr.*;
-        gop.value_ptr.*.* = new_handle;
+        stored_handle = gop.value_ptr.*;
+        if (lsp_synced and supports_build_system) {
+            trigger_closest_build_file_uri = stored_handle.closest_build_file_uri;
+            if (triggers_build_file_itself) trigger_build_file_uri = stored_handle.uri;
+        }
     }
 
     // Config loads are attributable to client-open (LspSync'd) documents only.
     // Fire on both the new-handle and the didOpen-over-existing path, so a doc
-    // lazily loaded first and opened later still loads its build file. The
-    // nearest-build trigger loads the build *file* directly: loading the build.zig
-    // handle alone no longer cascades into a config load now that these triggers
-    // are gated on lsp_synced (the build.zig handle is loaded on demand by the
-    // config worker instead).
+    // lazily loaded first and opened later still loads its build file. Queue
+    // after unlocking: `wait_group.async` may run the trigger inline when
+    // concurrency is unavailable, and the trigger takes the store lock itself.
     if (lsp_synced and supports_build_system) {
-        if (new_handle.closest_build_file_uri) |bzfuri| {
-            self.wait_group.concurrent(self.io, triggerGetOrLoadBuildFile, .{ self, bzfuri }) catch {};
+        if (trigger_closest_build_file_uri) |bzfuri| {
+            self.wait_group.async(self.io, triggerGetOrLoadBuildFile, .{ self, bzfuri });
         }
-        if (isBuildFile(uri) and !isInStd(uri)) {
-            self.wait_group.concurrent(self.io, triggerGetOrLoadBuildFile, .{ self, gop.key_ptr.* }) catch {
-                _ = try self.getOrLoadBuildFile(gop.key_ptr.*);
-            };
+        if (trigger_build_file_uri) |bfuri| {
+            self.wait_group.async(self.io, triggerGetOrLoadBuildFile, .{ self, bfuri });
         }
     }
 
-    return gop.value_ptr.*;
+    return stored_handle;
 }
 
 /// collects every file uri the given handle depends on
@@ -1369,8 +1673,9 @@ pub fn collectDependencies(
 /// **Thread safe** `getBuildFile` takes a shared lock, and every
 /// `configuration.roots.index` read/write happens under the `BldDoc`
 /// configuration mutex held via `getConfiguration`. The `workspaces`
-/// iteration is lock-free, relying on workspaces being static after server
-/// setup.
+/// iteration is lock-free: `WorkspaceStore` is loop-owned, mutated only in
+/// serialized lifecycle handlers, and the loop drains the background groups
+/// that reach this function through analysis before any mutation.
 pub fn uriFromImportStr(self: *DocumentStore, allocator: std.mem.Allocator, handle: *Handle, import_str: []const u8) error{ Canceled, OutOfMemory }!?Uri {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
@@ -1469,7 +1774,7 @@ pub fn uriFromImportStr(self: *DocumentStore, allocator: std.mem.Allocator, hand
                 const roots_count = build_cfg.roots.map.count();
                 if (roots_count == 0) break :closest;
                 if (!(build_cfg.roots.index < roots_count)) {
-                    log.err("root_id > roots.len; using id 0", .{});
+                    log.err("root_id exceeds roots.len; defaulting to root_id 0", .{});
                     build_cfg.roots.index = 0;
                 }
 
@@ -1482,8 +1787,8 @@ pub fn uriFromImportStr(self: *DocumentStore, allocator: std.mem.Allocator, hand
             }
 
             // gamba
-            for (self.workspaces.items) |wrkspc| search_wrkspc: {
-                const wrkspc_bld_fl_uri = wrkspc.build_file_uri orelse break :search_wrkspc;
+            for (self.workspaces.values()) |wrkspc| search_wrkspc: {
+                const wrkspc_bld_fl_uri = wrkspc.buildFileUri() orelse break :search_wrkspc;
                 const build_file = self.getBuildFile(wrkspc_bld_fl_uri) orelse break :search_wrkspc;
                 const build_cfg = build_file.getConfiguration(self.io);
                 defer build_cfg.release(self.io);
@@ -1491,7 +1796,7 @@ pub fn uriFromImportStr(self: *DocumentStore, allocator: std.mem.Allocator, hand
                 const roots_count = build_cfg.roots.map.count();
                 if (roots_count == 0) break :search_wrkspc;
                 if (!(build_cfg.roots.index < roots_count)) {
-                    log.err("root_id > roots.len; using id 0", .{});
+                    log.err("root_id exceeds roots.len; defaulting to root_id 0", .{});
                     build_cfg.roots.index = 0;
                 }
 
@@ -1511,7 +1816,7 @@ pub fn uriFromImportStr(self: *DocumentStore, allocator: std.mem.Allocator, hand
 
             //     if (build_config.roots.len != 0) {
             //         if (!(build_file.roots_index < build_config.roots.len)) {
-            //             log.err("root_id > roots.len; using id 0", .{});
+            //             log.err("root_id exceeds roots.len; defaulting to root_id 0", .{});
             //             build_file.roots_index = 0;
             //         }
 

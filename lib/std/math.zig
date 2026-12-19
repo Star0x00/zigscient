@@ -1,6 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std.zig");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const mem = std.mem;
 const testing = std.testing;
 const Alignment = std.mem.Alignment;
@@ -773,7 +773,7 @@ pub fn IntFittingRange(comptime from: comptime_int, comptime to: comptime_int) t
     return @Int(
         signedness,
         @as(u16, @intFromBool(signedness == .signed)) +
-            switch (if (from < 0) @max(@abs(from) - 1, to) else to) {
+            switch (if (from < 0) @max(-from - 1, to) else to) {
                 0 => 0,
                 else => |pos_max| 1 + log2(pos_max),
             },
@@ -1953,7 +1953,7 @@ pub fn log2(x: anytype) @TypeOf(x) {
     return switch (@typeInfo(T)) {
         .comptime_float, .float => @log2(x),
         .comptime_int => comptime {
-            std.debug.assert(x > 0);
+            assert(x > 0);
             var x_shifted = x;
             // First, calculate floorPowerOfTwo(x)
             var shift_amt = 1;
@@ -1971,7 +1971,7 @@ pub fn log2(x: anytype) @TypeOf(x) {
             return result;
         },
         .int => |int_info| log2_int(switch (int_info.signedness) {
-            .signed => @Int(.unsigned, int_info.bits -| 1),
+            .signed => @Int(.unsigned, int_info.bits - 1),
             .unsigned => T,
         }, @intCast(x)),
         else => @compileError("log2 not implemented for " ++ @typeName(T)),
@@ -2188,7 +2188,7 @@ pub fn log10_int(x: anytype) Log2Int(@TypeOf(x)) {
     if (@typeInfo(T) != .int or @typeInfo(T).int.signedness != .unsigned)
         @compileError("log10_int requires an unsigned integer, found " ++ @typeName(T));
 
-    std.debug.assert(x != 0);
+    assert(x != 0);
 
     const bit_size = @typeInfo(T).int.bits;
 

@@ -102,14 +102,14 @@ fn hoverSymbolWithType(
                         aw.writer.writeAll("```\n") catch break :blk;
                         const roots_count = build_config.roots.map.count();
                         if (roots_count == 0) {
-                            aw.writer.print("No Configuration Information available.\n\n", .{}) catch break :blk;
+                            aw.writer.print("No configuration information available.\n\n", .{}) catch break :blk;
                         } else if (!(build_config.roots.index < roots_count)) {
-                            aw.writer.print("Error: root_id {} is not within range of 0..{}\n\n", .{ build_config.roots.index, roots_count }) catch break :blk;
+                            aw.writer.print("root_id {} is out of range (expected 0..{}).\n\n", .{ build_config.roots.index, roots_count }) catch break :blk;
                         } else {
                             const compile_step = build_config.roots.map.values()[build_config.roots.index];
                             const is_valid_cs_index = build_config.roots.index < roots_count;
                             if (!is_valid_cs_index) {
-                                aw.writer.print("Current root_id > roots.len => defaulting to root_id 0\n\nModules:\n\n", .{}) catch break :blk;
+                                aw.writer.print("Current root_id exceeds roots.len; defaulting to root_id 0.\n\nModules:\n\n", .{}) catch break :blk;
                                 build_config.roots.index = 0;
                             } else aw.writer.print("### root_id: ```{}, \"{s}\"```\n\n", .{ build_config.roots.index, compile_step.name }) catch break :blk;
                             if (is_valid_cs_index) for (compile_step.mods.items) |mod| {
@@ -621,7 +621,6 @@ fn hoverKeyword(
     b.zdoc.computed_data.lock.lockSharedUncancelable(b.ds.io);
     defer b.zdoc.computed_data.lock.unlockShared(b.ds.io);
 
-    const args = b.zdoc.computed_data.type_decls.get(nodes[0]) orelse return null;
     const build = b.zdoc.computed_data.build orelse return null;
 
     if (!build.mutex.tryLock()) return null;
@@ -629,7 +628,9 @@ fn hoverKeyword(
 
     if (!build.has_completed_once) return null;
 
-    const zcu = build.compilation.?.zcu orelse return null;
+    const compilation = build.currentCompilation() orelse return null;
+    const args = b.zdoc.computed_data.typeDeclForBuild(build, nodes[0]) orelse return null;
+    const zcu = compilation.zcu orelse return null;
 
     std.debug.assert(switch (zcu.intern_pool.indexToKey(args.ty.toIntern())) {
         .enum_type,
@@ -719,7 +720,7 @@ fn lookupNav(
     defer handle.computed_data.lock.unlockShared(ds.io);
 
     const build = handle.computed_data.build orelse return null;
-    const compilation = build.compilation orelse return null;
+    const compilation = build.currentCompilation() orelse return null;
 
     if (!compilation.mutex.tryLock()) return null;
     defer compilation.mutex.unlock(ds.io);
@@ -812,8 +813,9 @@ fn getAirSlice(
         else => return null,
     };
 
-    const args = decl.handle.computed_data.air.get(node) orelse return null;
-    const zcu = build.compilation.?.zcu orelse return null;
+    const args = decl.handle.computed_data.airForBuild(build, node) orelse return null;
+    const compilation = build.currentCompilation() orelse return null;
+    const zcu = compilation.zcu orelse return null;
 
     var aw: std.Io.Writer.Allocating = .init(arena);
     errdefer aw.deinit();

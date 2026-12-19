@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Configuration = std.Build.Configuration;
 const Step = std.Build.Step;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const log = std.log;
 
 arena: Allocator,
@@ -1250,6 +1250,7 @@ fn addModule(s: *Serialize, m: *std.Build.Module) !Configuration.Module.Index {
             .link_libc = .init(m.link_libc),
             .link_libcpp = .init(m.link_libcpp),
             .no_builtin = .init(m.no_builtin),
+            .allow_deprecated = .init(m.allow_deprecated),
         },
         .owner = try s.builderToPackage(m.owner),
         .root_source_file = try s.addOptionalLazyPathEnum(m.root_source_file),

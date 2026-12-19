@@ -1244,7 +1244,7 @@ pub fn resolveSymbols(self: *Elf) !void {
     {
         // Dedup groups.
         const gpa = self.base.comp.gpa;
-        var table: std.StringHashMap(Ref) = .empty;
+        var table: std.hash_map.String(Ref) = .empty;
         defer table.deinit(gpa);
 
         for (self.objects.items) |index| {
@@ -4408,7 +4408,7 @@ const std = @import("std");
 const Io = std.Io;
 const build_options = @import("build_options");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const elf = std.elf;
 const fs = std.fs;
 const log = std.log.scoped(.link);
