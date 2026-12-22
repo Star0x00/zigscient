@@ -277,6 +277,14 @@ pub fn sq_ready(self: *IoUring) u32 {
     return self.sq.sqe_tail -% @atomicLoad(u32, self.sq.head, .acquire);
 }
 
+/// Returns how much space is left in the SQ ring.
+/// That is, how many times you may call get_sqe() before encountering an error.SubmissionQueueFull.
+/// Matches the implementation of io_uring_sq_space_left.
+pub fn sq_space_left(self: *IoUring) u32 {
+    const sq_capacity: u32 = @intCast(self.sq.sqes.len);
+    return sq_capacity - self.sq_ready();
+}
+
 /// Returns the number of CQEs in the completion queue, i.e. its length.
 /// These are CQEs that the application is yet to consume.
 /// Matches the implementation of io_uring_cq_ready in liburing.
@@ -1009,6 +1017,24 @@ pub fn cancel(
 ) !*linux.io_uring_sqe {
     const sqe = try self.get_sqe();
     sqe.prep_cancel(cancel_user_data, flags);
+    sqe.user_data = user_data;
+    return sqe;
+}
+
+/// Queues (but does not submit) an SQE to remove an existing operation on a file descriptor.
+/// Returns a pointer to the SQE.
+///
+/// Use the `IORING_ASYNC_CANCEL_ALL` flag if you wish to cancel operations on the fd which are
+/// either pending in the submission queue, or were submitted in a previous batch and are currently inflight.
+pub fn cancel_fd(
+    self: *IoUring,
+    user_data: u64,
+    fd: linux.fd_t,
+    flags: u32,
+) !*linux.io_uring_sqe {
+    assert(fd >= 0);
+    const sqe = try self.get_sqe();
+    sqe.prep_cancel_fd(fd, flags);
     sqe.user_data = user_data;
     return sqe;
 }

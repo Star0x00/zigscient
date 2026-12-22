@@ -26,6 +26,7 @@ const LazySrcLoc = Zcu.LazySrcLoc;
 const RangeSet = @import("RangeSet.zig");
 const target_util = @import("target.zig");
 const crash_report = @import("crash_report.zig");
+const dev = @import("dev.zig");
 const build_options = @import("build_options");
 const Compilation = @import("Compilation.zig");
 const InternPool = @import("InternPool.zig");
@@ -451,7 +452,10 @@ pub const Block = struct {
     /// AIR instruction for break instruction analysis.
     pub const Label = struct {
         zir_block: Zir.Inst.Index,
-        merges: Merges,
+        /// `null` for ad-hoc labels, which exist solely so
+        /// `.restore_err_ret_index_*` can look up `zir_block`; they carry no
+        /// runtime merges.
+        merges: ?Merges,
     };
 
     /// This `Block` indicates that an inline function call is happening
@@ -969,7 +973,7 @@ const LabeledBlock = struct {
 
     fn destroy(lb: *LabeledBlock, gpa: Allocator) void {
         lb.block.instructions.deinit(gpa);
-        lb.label.merges.deinit(gpa);
+        if (lb.label.merges) |*merges| merges.deinit(gpa);
         gpa.destroy(lb);
     }
 };
@@ -1745,7 +1749,7 @@ fn analyzeBodyInner(
                 // any `.restore_err_ret_index_*` instructions.
                 var label: Block.Label = .{
                     .zir_block = inst,
-                    .merges = undefined,
+                    .merges = null,
                 };
                 child_block.label = &label;
 
@@ -1798,7 +1802,7 @@ fn analyzeBodyInner(
 
                     var label: Block.Label = .{
                         .zir_block = inst,
-                        .merges = undefined,
+                        .merges = null,
                     };
                     child_block.label = &label;
 
@@ -1853,7 +1857,7 @@ fn analyzeBodyInner(
                     try labeled_block.block.instructions.appendSlice(gpa, block.instructions.items[block_index..]);
                     block.instructions.items.len = block_index;
 
-                    const block_result = try sema.resolveAnalyzedBlock(block, block.nodeOffset(inst_data.src_node), &labeled_block.block, &labeled_block.label.merges, need_debug_scope);
+                    const block_result = try sema.resolveAnalyzedBlock(block, block.nodeOffset(inst_data.src_node), &labeled_block.block, &labeled_block.label.merges.?, need_debug_scope);
                     {
                         // Destroy the ad-hoc block entry so that it does not interfere with
                         // the next iteration of comptime control flow, if any.
@@ -2620,6 +2624,15 @@ fn failWithInvalidPtrArithmetic(sema: *Sema, block: *Block, src: LazySrcLoc, ari
         break :msg msg;
     };
     return sema.failWithOwnedErrorMsg(block, msg);
+}
+
+fn failWithPtrUnderflow(sema: *Sema, block: *Block, src: LazySrcLoc) CompileError {
+    return sema.failWithOwnedErrorMsg(block, msg: {
+        const msg = try sema.errMsg(src, "pointer computation here causes illegal behavior", .{});
+        errdefer msg.destroy(sema.gpa);
+        try sema.errNote(src, msg, "resulting pointer exceeds bounds of containing value which may trigger overflow", .{});
+        break :msg msg;
+    });
 }
 
 /// We don't return a pointer to the new error note because the pointer
@@ -5182,7 +5195,7 @@ fn zirLoop(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError
     child_block.runtime_cond = null;
     child_block.runtime_loop = src;
     child_block.runtime_index.increment();
-    const merges = &child_block.label.?.merges;
+    const merges = &child_block.label.?.merges.?;
 
     defer child_block.instructions.deinit(gpa);
     defer merges.deinit(gpa);
@@ -5276,9 +5289,9 @@ fn zirBlock(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileErro
     };
 
     defer child_block.instructions.deinit(gpa);
-    defer label.merges.deinit(gpa);
+    defer label.merges.?.deinit(gpa);
 
-    return sema.resolveBlockBody(parent_block, src, &child_block, body, inst, &label.merges);
+    return sema.resolveBlockBody(parent_block, src, &child_block, body, inst, &label.merges.?);
 }
 
 /// Semantically analyze the given ZIR body, emitting any resulting runtime code into the AIR block
@@ -5762,14 +5775,14 @@ fn zirBreak(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) CompileError
     while (true) {
         if (block.label) |label| {
             if (label.zir_block == zir_block) {
-                const br_ref = try start_block.addBr(label.merges.block_inst, operand);
+                const br_ref = try start_block.addBr(label.merges.?.block_inst, operand);
                 const src_loc = if (extra.operand_src_node.unwrap()) |operand_src_node|
                     start_block.nodeOffset(operand_src_node)
                 else
                     null;
-                try label.merges.src_locs.append(sema.gpa, src_loc);
-                try label.merges.results.append(sema.gpa, operand);
-                try label.merges.br_list.append(sema.gpa, br_ref.toIndex().?);
+                try label.merges.?.src_locs.append(sema.gpa, src_loc);
+                try label.merges.?.results.append(sema.gpa, operand);
+                try label.merges.?.br_list.append(sema.gpa, br_ref.toIndex().?);
                 block.runtime_index.increment();
                 if (block.runtime_cond == null and block.runtime_loop == null) {
                     block.runtime_cond = start_block.runtime_cond orelse start_block.runtime_loop;
@@ -5810,9 +5823,9 @@ fn zirSwitchContinue(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) Com
     while (true) : (block = block.parent.?) {
         if (block.label) |label| {
             if (label.zir_block == switch_inst) {
-                const br_ref = try start_block.addBr(label.merges.block_inst, operand);
-                try label.merges.extra_insts.append(sema.gpa, br_ref.toIndex().?);
-                try label.merges.extra_src_locs.append(sema.gpa, operand_src);
+                const br_ref = try start_block.addBr(label.merges.?.block_inst, operand);
+                try label.merges.?.extra_insts.append(sema.gpa, br_ref.toIndex().?);
+                try label.merges.?.extra_src_locs.append(sema.gpa, operand_src);
                 block.runtime_index.increment();
                 if (block.runtime_cond == null and block.runtime_loop == null) {
                     block.runtime_cond = start_block.runtime_cond orelse start_block.runtime_loop;
@@ -5878,7 +5891,13 @@ fn zirDbgVarPtr(
 
             .comptime_alloc => { // `comptime var`
                 assert(ptr_key.byte_offset == 0);
-                // The backend mustn't see `comptime var`s (nor `const`s referencing them), so nothing here.
+                // The backend mustn't see `comptime var`s (nor `const`s
+                // referencing them), so nothing is emitted where it runs. The
+                // lsp_server env runs no backend, so there the analysis layer
+                // can observe them like any other var.
+                if (dev.env == .lsp_server) {
+                    try sema.addDbgVar(block, .fromIntern(comptime_known_ptr.toIntern()), .dbg_var_ptr, name, str_op.tree_data_index);
+                }
             },
 
             .uav => |uav| { // comptime-known `const`
@@ -5910,13 +5929,18 @@ fn addDbgVar(
     name: []const u8,
     tree_data_index: u32,
 ) CompileError!void {
-    // if (block.isComptime() or block.ownerModule().strip) return;
-
-    // const pt = sema.pt;
-    // const zcu = pt.zcu;
-    // if (sema.resolveValue(operand)) |operand_val| {
-    //     if (operand_val.canMutateComptimeVarState(zcu)) return;
-    // }
+    // The backend must not observe dbg vars over comptime-var state, and
+    // stripped or comptime blocks carry no debug info, so upstream drops
+    // them. The lsp_server env runs no backend, and zigscient's analysis
+    // layer wants full visibility, so the filters apply only elsewhere.
+    if (dev.env != .lsp_server) {
+        if (block.isComptime() or block.ownerModule().strip) return;
+        const pt = sema.pt;
+        const zcu = pt.zcu;
+        if (sema.resolveValue(operand)) |operand_val| {
+            if (operand_val.canMutateComptimeVarState(zcu)) return;
+        }
+    }
 
     // To ensure the lexical scoping is known to backends, this alloc must be
     // within a real runtime block. We set a flag which communicates information
@@ -7526,7 +7550,7 @@ fn zirFreeze(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     }
 
     if (sema.resolveValue(operand)) |val| {
-        if (!val.isUndef(zcu)) return operand;
+        if (!try sema.anyUndef(block, operand_src, val)) return operand;
         const scalar_value: Value = switch (scalar_ty.zigTypeTag(zcu)) {
             .bool => .false,
             .int => .fromInterned(try pt.intern(.{ .int = .{
@@ -7535,7 +7559,13 @@ fn zirFreeze(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
             } })),
             else => unreachable,
         };
-        return .fromValue(try splat(sema, operand_ty, scalar_value));
+        if (val.isUndef(zcu)) return .fromValue(try splat(sema, operand_ty, scalar_value));
+        const elems = try sema.arena.alloc(InternPool.Index, operand_ty.vectorLen(zcu));
+        for (elems, 0..) |*elem, elem_idx| {
+            const elem_val = try val.elemValue(pt, elem_idx);
+            elem.* = if (elem_val.isUndef(zcu)) scalar_value.toIntern() else elem_val.toIntern();
+        }
+        return .fromValue(try pt.aggregateValue(operand_ty, elems));
     }
 
     return block.addUnOp(.freeze, operand);
@@ -9963,7 +9993,7 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     };
     var child_block = block.makeSubBlock();
     child_block.label = &label;
-    const merges = &child_block.label.?.merges;
+    const merges = &child_block.label.?.merges.?;
     defer child_block.instructions.deinit(gpa);
     defer merges.deinit(gpa);
 
@@ -10120,7 +10150,7 @@ fn zirSwitchBlock(
     };
     var child_block = block.makeSubBlock();
     child_block.label = &label;
-    const merges = &child_block.label.?.merges;
+    const merges = &child_block.label.?.merges.?;
     defer child_block.instructions.deinit(sema.gpa);
     defer merges.deinit(sema.gpa);
 
@@ -15263,8 +15293,11 @@ fn analyzeArithmetic(
                 try sema.checkLogicalPtrOperation(block, src, rhs_ty);
                 const lhs_int = try block.addTyOp(.int_from_ptr, .usize, lhs);
                 const rhs_int = try block.addTyOp(.int_from_ptr, .usize, rhs);
-                const address = try block.addBinOp(.sub_wrap, lhs_int, rhs_int);
-                return try block.addBinOp(.div_exact, address, try pt.intRef(.usize, elem_size));
+                const diff = if (block.wantSafety() and want_safety) diff: {
+                    try sema.preparePanicId(src, .integer_overflow);
+                    break :diff try block.addBinOp(.sub_safe, lhs_int, rhs_int);
+                } else try block.addBinOp(.sub, lhs_int, rhs_int);
+                return try block.addBinOp(.div_exact, diff, try pt.intRef(.usize, elem_size));
             }
         } else {
             switch (lhs_ty.ptrSize(zcu)) {
@@ -15423,8 +15456,11 @@ fn analyzePtrArithmetic(
 
         if (index == 0) return ptr;
         if (air_tag == .ptr_sub) {
-            const elem_size = elem_ty.abiSize(zcu);
-            return .fromValue(try sema.ptrSubtract(block, op_src, ptr_val, index * elem_size, new_ptr_ty));
+            const result = ptr_val.ptrSubtractElems(index, new_ptr_ty, pt) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PointerUnderflow => return sema.failWithPtrUnderflow(block, op_src),
+            };
+            return .fromValue(result);
         } else {
             return .fromValue(try pt.getCoerced(try ptr_val.ptrElem(index, pt), new_ptr_ty));
         }
@@ -18123,19 +18159,44 @@ fn ensurePostHoc(sema: *Sema, block: *Block, dest_block: Zir.Inst.Index) !*Label
 /// break from an inline loop. In such case we must convert it to
 /// a runtime break.
 fn addRuntimeBreak(sema: *Sema, child_block: *Block, block_inst: Zir.Inst.Index, break_operand: Zir.Inst.Ref) !void {
-    const labeled_block = try sema.ensurePostHoc(child_block, block_inst);
-
     const operand = sema.resolveInst(break_operand);
-    const br_ref = try child_block.addBr(labeled_block.label.merges.block_inst, operand);
 
-    try labeled_block.label.merges.results.append(sema.gpa, operand);
-    try labeled_block.label.merges.br_list.append(sema.gpa, br_ref.toIndex().?);
-    try labeled_block.label.merges.src_locs.append(sema.gpa, null);
+    var target_block: ?*Block = child_block;
+    while (target_block) |candidate| : (target_block = candidate.parent) {
+        const label = candidate.label orelse continue;
+        if (label.zir_block != block_inst) continue;
+        switch (sema.code.instructions.items(.tag)[@backingInt(label.zir_block)]) {
+            .block_inline, .block_comptime => continue,
+            else => {},
+        }
+        // Ad-hoc labels carry no merges, so this block cannot receive the
+        // break; keep looking toward an ancestor that can.
+        if (label.merges) |*merges| {
+            return sema.addRuntimeBreakToBlock(child_block, candidate, merges, operand);
+        }
+    }
 
-    labeled_block.block.runtime_index.increment();
-    if (labeled_block.block.runtime_cond == null and labeled_block.block.runtime_loop == null) {
-        labeled_block.block.runtime_cond = child_block.runtime_cond orelse child_block.runtime_loop;
-        labeled_block.block.runtime_loop = child_block.runtime_loop;
+    const labeled_block = try sema.ensurePostHoc(child_block, block_inst);
+    return sema.addRuntimeBreakToBlock(child_block, &labeled_block.block, &labeled_block.label.merges.?, operand);
+}
+
+fn addRuntimeBreakToBlock(
+    sema: *Sema,
+    child_block: *Block,
+    target_block: *Block,
+    merges: *Block.Merges,
+    operand: Air.Inst.Ref,
+) !void {
+    const br_ref = try child_block.addBr(merges.block_inst, operand);
+
+    try merges.results.append(sema.gpa, operand);
+    try merges.br_list.append(sema.gpa, br_ref.toIndex().?);
+    try merges.src_locs.append(sema.gpa, null);
+
+    target_block.runtime_index.increment();
+    if (target_block.runtime_cond == null and target_block.runtime_loop == null) {
+        target_block.runtime_cond = child_block.runtime_cond orelse child_block.runtime_loop;
+        target_block.runtime_loop = child_block.runtime_loop;
     }
 }
 
@@ -24337,14 +24398,7 @@ pub fn ptrSubtract(sema: *Sema, block: *Block, src: LazySrcLoc, ptr_val: Value, 
         .ptr => |ptr| ptr,
         else => unreachable,
     };
-    if (ptr.byte_offset < byte_subtract) {
-        return sema.failWithOwnedErrorMsg(block, msg: {
-            const msg = try sema.errMsg(src, "pointer computation here causes illegal behavior", .{});
-            errdefer msg.destroy(sema.gpa);
-            try sema.errNote(src, msg, "resulting pointer exceeds bounds of containing value which may trigger overflow", .{});
-            break :msg msg;
-        });
-    }
+    if (ptr.byte_offset < byte_subtract) return sema.failWithPtrUnderflow(block, src);
     return Value.fromInterned(try pt.intern(.{ .ptr = .{
         .ty = new_ty.toIntern(),
         .base_addr = ptr.base_addr,

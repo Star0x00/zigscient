@@ -393,21 +393,7 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
     const cs_ptr = self.build.state.?;
     cs_ptr.* = .{};
     cs_ptr.*.project_root_path = proj_path;
-    cs_ptr.*.io_impl = switch (build_options.io_mode) {
-        .threaded => .init(compiler.globals.root_gpa, .{
-            .stack_size = compiler.thread_stack_size,
-
-            .argv0 = .init(compiler.globals.init.args),
-            .environ = compiler.globals.init.environ,
-        }),
-        .evented => try .init(compiler.globals.root_gpa, .{
-            .argv0 = .init(compiler.globals.init.args),
-            .environ = compiler.globals.init.environ,
-
-            .backing_allocator_needs_mutex = false,
-        }),
-    };
-    cs_ptr.*.io = cs_ptr.*.io_impl.io();
+    try cs_ptr.initIo();
 
     var hasher: std.hash.Wyhash = .init(@intFromPtr(cs_ptr));
     hasher.update(proj_path);
@@ -416,7 +402,7 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
 
     const gpa = switch (build_options.io_mode) {
         .threaded => compiler.globals.root_gpa,
-        .evented => cs_ptr.*.io_impl.allocator(),
+        .evented => cs_ptr.io_impl.?.allocator(),
     };
 
     const cmd = self.build.args[1];
@@ -445,6 +431,12 @@ fn initCompilation(self: *BldDoc, ds: *DocumentStore) error{ Canceled, OutOfMemo
         error.Canceled, error.OutOfMemory => |e| return e,
         else => cleanup = true,
     };
+
+    if (hooks_mod.enabled) {
+        if (!cleanup) {
+            if (ds.test_hooks.compilation_attached) |event| event.set(ds.io);
+        }
+    }
 }
 
 pub fn deinit(self: *BldDoc, allocator: std.mem.Allocator) void {
@@ -469,6 +461,7 @@ pub fn deinit(self: *BldDoc, allocator: std.mem.Allocator) void {
 const BldDoc = @This();
 
 const build_options = @import("build_options");
+const hooks_mod = @import("../hooks.zig");
 const ls_kit = @import("ls-kit");
 const std = @import("std");
 const uri_util = @import("../util/uri.zig");
