@@ -24,6 +24,7 @@
 //
 
 const std = @import("std");
+const assert = std.safety.assert;
 const builtin = @import("builtin");
 const options = @import("tracy options");
 
@@ -85,7 +86,7 @@ pub const Ctx = if (enable) ___tracy_c_zone_context else struct {
     }
 };
 
-pub inline fn trace(comptime src: std.builtin.SourceLocation) Ctx {
+pub inline fn trace(comptime src: std.lang.SourceLocation) Ctx {
     if (!enable) return .{};
 
     const global = struct {
@@ -105,7 +106,7 @@ pub inline fn trace(comptime src: std.builtin.SourceLocation) Ctx {
     }
 }
 
-pub inline fn traceNamed(comptime src: std.builtin.SourceLocation, comptime name: [:0]const u8) Ctx {
+pub inline fn traceNamed(comptime src: std.lang.SourceLocation, comptime name: [:0]const u8) Ctx {
     if (!enable) return .{};
 
     const global = struct {
@@ -154,7 +155,7 @@ pub fn TracyAllocator(comptime name: ?[:0]const u8) type {
         }
 
         fn allocFn(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-            std.debug.assert(len > 0);
+            assert(len > 0);
             const self: *Self = @ptrCast(@alignCast(ptr));
             const new_memory = self.parent_allocator.rawAlloc(len, alignment, ret_addr) orelse {
                 messageColor("allocation failed", 0xFF0000);
@@ -169,7 +170,7 @@ pub fn TracyAllocator(comptime name: ?[:0]const u8) type {
         }
 
         fn resizeFn(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-            std.debug.assert(memory.len > 0 and new_len > 0);
+            assert(memory.len > 0 and new_len > 0);
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (!self.parent_allocator.rawResize(memory, alignment, new_len, ret_addr)) return false;
             if (name) |n| {
@@ -183,7 +184,7 @@ pub fn TracyAllocator(comptime name: ?[:0]const u8) type {
         }
 
         fn remapFn(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            std.debug.assert(memory.len > 0 and new_len > 0);
+            assert(memory.len > 0 and new_len > 0);
             const self: *Self = @ptrCast(@alignCast(ptr));
             const new_memory = self.parent_allocator.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
             if (name) |n| {
@@ -197,7 +198,7 @@ pub fn TracyAllocator(comptime name: ?[:0]const u8) type {
         }
 
         fn freeFn(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-            std.debug.assert(memory.len > 0);
+            assert(memory.len > 0);
             if (name) |n| {
                 freeNamed(memory.ptr, n);
             } else {

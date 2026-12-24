@@ -7,7 +7,7 @@ const native_endian = builtin.cpu.arch.endian();
 const std = @import("std");
 const c = @This();
 const maxInt = std.math.maxInt;
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const page_size = std.heap.page_size_min;
 const linux = std.os.linux;
 const emscripten = std.os.emscripten;
@@ -1200,6 +1200,7 @@ pub const F = switch (native_os) {
         pub const GETLK = 7;
         pub const SETLK = 8;
         pub const SETLKW = 9;
+        pub const DUPFD_CLOEXEC = 10;
 
         pub const RDLCK = 1;
         pub const UNLCK = 2;

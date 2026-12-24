@@ -51,6 +51,13 @@ const TempDir = struct {
 /// makes the arena retry with an exact-fit size, so a single-index failure
 /// gets absorbed by the fallback and never surfaces. Resizes pass through
 /// and do not consume an index.
+///
+/// Index-window injection is only safe when the window covers the arena's
+/// amortized+exact-fit pair (the arena's first node allocation). A test that
+/// targets an allocation behind a *successful* arena allocation must use a
+/// seam hook instead: the arena may grow its node in place or allocate a new
+/// node depending on the inner allocator's bucket size and path length, which
+/// shifts later indices.
 const FailNthAllocator = struct {
     inner: std.mem.Allocator,
     fail_from: usize,
@@ -141,7 +148,7 @@ test "workspace_store - duplicate live URI returns the existing record without a
     // Same bytes in a separately allocated buffer, through an allocator that
     // fails on any allocation: the lookup must be content-based and must not
     // allocate an ID or a record.
-    const equal_uri = try std.fmt.allocPrint(allocator, "file:///workspace/{s}", .{"a"});
+    const equal_uri = try allocator.print("file:///workspace/{s}", .{"a"});
     defer allocator.free(equal_uri);
     var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = 0 });
     try expectSame(first, try store.register(failing.allocator(), equal_uri));
@@ -184,7 +191,7 @@ test "workspace_store - values preserves insertion order across inserts and remo
     // Growing the containers must not move records.
     for (0..16) |i| {
         var buf: [64]u8 = undefined;
-        const uri = try std.fmt.bufPrint(&buf, "file:///workspace/extra{d}", .{i});
+        const uri = try std.mem.print(&buf, "file:///workspace/extra{d}", .{i});
         _ = try store.register(allocator, uri);
     }
     try std.testing.expectEqual(@as(usize, 19), store.len());
@@ -337,8 +344,7 @@ test "workspace_store - activation creates the build document and enqueues one w
     var started: std.Io.Event = .unset;
     server.preopen.test_hooks.walk_started = &started;
 
-    const init_params_json = try std.fmt.allocPrint(
-        allocator,
+    const init_params_json = try allocator.print(
         "{{\"capabilities\":{{}},\"workspaceFolders\":[{{\"uri\":\"{s}\",\"name\":\"ws\"}}]}}",
         .{ws_uri},
     );
@@ -390,8 +396,7 @@ test "workspace_store - a repeated initialized does not re-activate a record" {
     var finished: std.Io.Event = .unset;
     server.preopen.test_hooks.walk_finished = &finished;
 
-    const init_params_json = try std.fmt.allocPrint(
-        allocator,
+    const init_params_json = try allocator.print(
         "{{\"capabilities\":{{}},\"workspaceFolders\":[{{\"uri\":\"{s}\",\"name\":\"ws\"}}]}}",
         .{ws_uri},
     );
@@ -533,8 +538,7 @@ test "workspace_store - a failed activation leaves no partial build file link" {
     server.document_store.test_hooks.config_worker_stop = true;
     server.document_store.settings.bss_check = .success;
 
-    const init_params_json = try std.fmt.allocPrint(
-        allocator,
+    const init_params_json = try allocator.print(
         "{{\"capabilities\":{{}},\"workspaceFolders\":[{{\"uri\":\"{s}\",\"name\":\"ws\"}}]}}",
         .{ws_uri},
     );
@@ -547,18 +551,13 @@ test "workspace_store - a failed activation leaves no partial build file link" {
     );
     _ = try server.sendRequestSync(arena, "initialize", init_params);
 
-    // Allocation 0 is the path-conversion arena (the amortized request
-    // succeeds, so no fallback follows), 1 is the build file URI, and 2 is
-    // the walk's first allocation inside `enqueue` — failing it lands after
-    // the build document loaded but before the walk is enqueued and before
-    // the link is committed. The loaded build document stays owned by the
-    // store, and the uncommitted URI is freed (a leak would fail the test's
-    // allocator check).
-    var failer: FailNthAllocator = .{ .inner = allocator, .fail_from = 2, .fail_until = 3 };
-    const saved_allocator = server.allocator;
-    server.allocator = failer.allocator();
+    // Fail at the walk-enqueue seam: after the build document has loaded and
+    // the pending build-file URI has been allocated, but before the walk is
+    // enqueued and before the link is committed. The loaded build document
+    // stays owned by the store, and the uncommitted URI is freed (a leak
+    // would fail the test's allocator check).
+    server.preopen.test_hooks.enqueue_fail = true;
     const result = server.sendNotificationSync(arena, "initialized", .{});
-    server.allocator = saved_allocator;
 
     try std.testing.expectError(error.OutOfMemory, result);
     const workspace = server.workspaces.find(ws_uri).?;
@@ -599,8 +598,7 @@ test "workspace_store - removal cancels the workspace's walk and leaves the othe
     server.document_store.test_hooks.config_worker_stop = true;
     server.document_store.settings.bss_check = .success;
 
-    const init_params_json = try std.fmt.allocPrint(
-        allocator,
+    const init_params_json = try allocator.print(
         "{{\"capabilities\":{{}},\"workspaceFolders\":[{{\"uri\":\"{s}\",\"name\":\"keep\"}},{{\"uri\":\"file:///ws-drop\",\"name\":\"drop\"}}]}}",
         .{keep_uri},
     );
@@ -676,8 +674,7 @@ test "workspace_store - handles and build docs survive removal" {
     server.document_store.test_hooks.config_worker_stop = true;
     server.document_store.settings.bss_check = .success;
 
-    const init_params_json = try std.fmt.allocPrint(
-        allocator,
+    const init_params_json = try allocator.print(
         "{{\"capabilities\":{{}},\"workspaceFolders\":[{{\"uri\":\"{s}\",\"name\":\"ws\"}}]}}",
         .{ws_uri},
     );

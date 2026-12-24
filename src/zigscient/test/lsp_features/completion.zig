@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.safety.assert;
 const ls_kit = @import("ls-kit");
 
 const Context = @import("../harness/context.zig").Context;
@@ -488,7 +489,7 @@ test "std.ArrayHashMap" {
 test "std.HashMap" {
     try testCompletion(
         \\const std = @import("std");
-        \\const map: std.StringHashMapUnmanaged(void) = undefined;
+        \\const map: std.hash_map.String(void) = undefined;
         \\const key = map.getKey("");
         \\const foo = key.?.<cursor>
     , &.{
@@ -498,7 +499,7 @@ test "std.HashMap" {
     try testCompletion(
         \\const std = @import("std");
         \\const S = struct { alpha: u32 };
-        \\const map: std.AutoHashMapUnmanaged(u32, S) = undefined;
+        \\const map: std.hash_map.Auto(u32, S) = undefined;
         \\const s = map.get(0);
         \\const foo = s.?.<cursor>
     , &.{
@@ -507,7 +508,7 @@ test "std.HashMap" {
     try testCompletion(
         \\const std = @import("std");
         \\const S = struct { alpha: u32 };
-        \\const map: std.AutoHashMapUnmanaged(u32, S) = undefined;
+        \\const map: std.hash_map.Auto(u32, S) = undefined;
         \\const gop = try map.getOrPut(undefined, 0);
         \\const foo = gop.value_ptr.<cursor>
     , &.{
@@ -4781,8 +4782,8 @@ fn testCompletionWithOptions(
     }).completion_list;
 
     for (completion_list.items) |item| {
-        std.debug.assert(!(!options.enable_snippets and item.insertTextFormat == .Snippet));
-        std.debug.assert(!(item.kind == .Snippet and item.insertTextFormat != .Snippet));
+        assert(!(!options.enable_snippets and item.insertTextFormat == .Snippet));
+        assert(!(item.kind == .Snippet and item.insertTextFormat != .Snippet));
     }
 
     var actual = try extractCompletionLabels(completion_list.items);
@@ -4899,7 +4900,7 @@ fn testCompletionWithOptions(
                 std.mem.findScalar(types.completion.Item.Tag, tags, .Deprecated) != null
             else
                 false;
-            std.debug.assert(actual_deprecated == (actual_completion.deprecated orelse false));
+            assert(actual_deprecated == (actual_completion.deprecated orelse false));
             if (expected_completion.deprecated == actual_deprecated) break :blk;
 
             try error_builder.msgAtIndex("completion item '{s}' should {s} be marked as deprecated but {s}!", test_uri, cursor_idx, .err, .{
@@ -5041,9 +5042,9 @@ fn testCompletionTextEdit(
     };
     const completion_item = try searchCompletionItemWithLabel(response.completion_list, options.label);
 
-    std.debug.assert(completion_item.additionalTextEdits == null); // unsupported
-    std.debug.assert(!(!options.enable_snippets and completion_item.insertTextFormat == .Snippet));
-    std.debug.assert(!(completion_item.kind == .Snippet and completion_item.insertTextFormat != .Snippet));
+    assert(completion_item.additionalTextEdits == null); // unsupported
+    assert(!(!options.enable_snippets and completion_item.insertTextFormat == .Snippet));
+    assert(!(completion_item.kind == .Snippet and completion_item.insertTextFormat != .Snippet));
 
     // Assumes that a `insert_replace_edit` response is sent. This doesn't have to be the case if the text edits for insert and replace are the same.
     const edit: types.completion.Item.InsertReplaceEdit = completion_item.textEdit.?.insert_replace_edit;

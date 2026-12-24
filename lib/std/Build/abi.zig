@@ -7,7 +7,7 @@
 //! * The build runner communicates with the web interface over a WebSocket connection
 //! * The build runner communicates with `libfuzzer` over a shared memory-mapped file
 const std = @import("std");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 
 // Check that no WebSocket message type has implicit padding bits. This ensures we never send any
 // undefined bits over the wire, and also helps validate that the layout doesn't differ between, for
@@ -277,7 +277,7 @@ pub const fuzz = struct {
                         // Reject types that don't have a fixed bitsize (esp. usize)
                         // since they are not gauraunteed to fit in a u64 across targets.
                         //
-                        // std.mem.indexOfScalar is not used to avoid backward branches
+                        // std.mem.findScalar is not used to avoid backward branches
                         // and preserve the eval branch quota.
                         if (T == usize or T == c_char or T == c_ushort or
                             T == c_uint or T == c_ulong or T == c_ulonglong)

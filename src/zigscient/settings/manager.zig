@@ -7,11 +7,22 @@ const builtin = @import("builtin");
 
 const zig_util = @import("zig_util.zig");
 const Default = @import("Default.zig");
+const helpers = @import("helpers.zig");
+const logkv = @import("../util/logkv.zig");
 
 const known_folders = @import("known-folders");
 const tracy = @import("tracy");
 
-const log = std.log.scoped(.ls_sett);
+const log = std.log.scoped(.ls_settings);
+
+// Pure parse/merge/load helpers live in helpers.zig; aliased here so the
+// resolution code below keeps its original names.
+const UnresolvedSettings = helpers.UnresolvedSettings;
+const DidChange = helpers.DidChange;
+const option = helpers.option;
+const file_system_settings = helpers.file_system_settings;
+const loadFromFile = helpers.loadFromFile;
+const loadFromSystem = helpers.loadFromSystem;
 
 pub const Manager = struct {
     io: std.Io,
@@ -46,6 +57,10 @@ pub const Manager = struct {
     pub const BssCheckState = enum {
         success,
         failure_unsupported_zig_version,
+        /// The runtime zig's `std.Build.Configuration` serialization layout
+        /// differs from the vendored one; config cache files it writes cannot
+        /// be read by this build.
+        failure_unsupported_config_format,
         failure_self_exe_path_null,
         pending,
     };
@@ -101,17 +116,33 @@ pub const Manager = struct {
         lsp_configuration,
     };
 
+    /// Owned, pre-formatted load-failure messages for the caller to show;
+    /// allocated from the `result_allocator` passed to `loadValues`, so
+    /// `deinit` must be called with that same allocator. A bad settings file
+    /// never fails the load itself — its message lands here and defaults
+    /// stand in.
+    pub const LoadValuesResult = struct {
+        messages: [][]const u8,
+
+        pub fn deinit(result: *LoadValuesResult, allocator: std.mem.Allocator) void {
+            for (result.messages) |msg| allocator.free(msg);
+            allocator.free(result.messages);
+            result.* = undefined;
+        }
+    };
+
     pub fn loadValues(
         settman: *Manager,
-        server: *Server,
+        result_allocator: std.mem.Allocator,
         maybe_settings_path: ?[]const u8,
-    ) error{ Canceled, OutOfMemory }!void {
+    ) error{ Canceled, OutOfMemory }!LoadValuesResult {
         const tracy_zone = tracy.trace(@src());
         defer tracy_zone.end();
 
         var arena: std.heap.ArenaAllocator = .init(settman.allocator);
         defer arena.deinit();
         var settings: Default = .{};
+        var messages: std.ArrayList([]const u8) = .empty;
 
         blk: {
             var result = if (maybe_settings_path) |settings_file_path|
@@ -122,15 +153,16 @@ pub const Manager = struct {
 
             switch (result) {
                 .success => |*ok| {
-                    log.info("$ Loaded {q}", .{ok.path});
+                    logkv.info(log, "loaded", .{ .path = ok.path });
                     settings = ok.values;
                     arena.state = ok.arena;
                     ok.arena = .{};
                 },
                 .failure => |payload| {
-                    const message = try payload.toMessage(settman.allocator) orelse break :blk;
-                    defer settman.allocator.free(message);
-                    jsonrpc.showMessage(server, .Error, "Failed to load settings:\n{s}", .{message});
+                    const message = try payload.toMessage(result_allocator) orelse break :blk;
+                    defer result_allocator.free(message);
+                    const formatted = try result_allocator.print("Failed to load settings:\n{s}", .{message});
+                    try messages.append(result_allocator, formatted);
                 },
                 .not_found => {},
             }
@@ -143,7 +175,7 @@ pub const Manager = struct {
             }
 
             const cache_dir_path = try known_folders.getPath(settman.io, settman.allocator, settman.environ_map, .cache) orelse {
-                jsonrpc.showMessage(server, .Error, "Failed to resolve global cache directory.", .{});
+                try messages.append(result_allocator, try result_allocator.print("Failed to resolve global cache directory.", .{}));
                 break :blk;
             };
             defer settman.allocator.free(cache_dir_path);
@@ -151,7 +183,8 @@ pub const Manager = struct {
             settings.global_cache_path = try std.fs.path.join(arena.allocator(), &.{ cache_dir_path, "zig" });
         }
 
-        try server.settings_manager.setSettingsFromDefault(.frontend, &settings);
+        try settman.setSettingsFromDefault(.frontend, &settings);
+        return .{ .messages = try messages.toOwnedSlice(result_allocator) };
     }
 
     /// Does not resolve or validate settings until `resolveSettings` has been called.
@@ -234,10 +267,29 @@ pub const Manager = struct {
             .zig_lib_path = if (builtin.os.tag == .wasi) "/lib" else null,
             .global_cache_path = if (builtin.os.tag == .wasi) "/cache" else null,
         };
-        for (manager.impl.settings.values) |unresolved_settings| {
-            inline for (comptime std.meta.fieldNames(UnresolvedSettings)) |field_name| {
+        // Tags apply in increasing priority; the last tag setting a field wins.
+        // A field left `null` here was filled by derivation or gap-filling
+        // below, not provided by any source, and logs as derived.
+        const field_count = comptime @typeInfo(UnresolvedSettings).@"struct".field_names.len;
+        comptime std.safety.assert(field_count == @typeInfo(Default).@"struct".field_names.len);
+        var winning_sources: [field_count]?Tag = undefined;
+        for (&winning_sources) |*source| source.* = null;
+        // `EnumArray.values` is ordered by tag declaration; pairing the tags
+        // with the values keeps attribution correct even if `Tag` ever gains
+        // explicit, non-contiguous backing values.
+        const tag_names = @typeInfo(Tag).@"enum".field_names;
+        const source_tags: [tag_names.len]Tag = comptime blk: {
+            var tags: [tag_names.len]Tag = undefined;
+            for (tag_names, 0..) |tag_name, i| {
+                tags[i] = @field(Tag, tag_name);
+            }
+            break :blk tags;
+        };
+        for (source_tags, manager.impl.settings.values) |source_tag, unresolved_settings| {
+            inline for (comptime std.meta.fieldNames(UnresolvedSettings), 0..) |field_name, field_index| {
                 if (@field(unresolved_settings, field_name)) |new_value| {
                     @field(settings, field_name) = new_value;
+                    winning_sources[field_index] = source_tag;
                 }
             }
         }
@@ -248,7 +300,7 @@ pub const Manager = struct {
             messages.deinit(result_allocator);
         }
 
-        try validateSettings(io, result_allocator, &settings, &messages);
+        try validateSettings(io, result_allocator, &settings, &manager.settings, &messages);
 
         if (settings.zig_exe_path == null) blk: {
             if (!std.process.can_spawn) break :blk;
@@ -269,7 +321,10 @@ pub const Manager = struct {
 
         if (zig_unchanged) {
             // Values from the configuration still win: only fill the gaps.
-            if (settings.zig_lib_path == null) settings.zig_lib_path = manager.settings.zig_lib_path;
+            // `zig_lib_path` is deliberately not gap-filled: re-deriving it
+            // from the cached `zig_info` below costs no subprocess, and
+            // filling the gap here would make unsetting the setting a no-op —
+            // the previously resolved value would stick until restart.
             if (settings.global_cache_path == null) settings.global_cache_path = manager.settings.global_cache_path;
             if (settings.builtin_path == null) settings.builtin_path = manager.settings.builtin_path;
         }
@@ -318,22 +373,35 @@ pub const Manager = struct {
             [_]enum { open, create }{ .open, .create },
             [_][]const u8{ "zig library", "global cache" },
         ) |opt_path, result_dir, action, name| {
-            const path = opt_path.* orelse continue;
+            const path = opt_path.* orelse {
+                // No usable path: the resolved directory goes null with it, so
+                // consumers gate out instead of reading a stale directory.
+                swapResolvedDirectory(result_dir, null, io);
+                continue;
+            };
+            // An unchanged path keeps its handle: reopening would churn the fd
+            // for nothing, and a transient reopen failure would otherwise drop
+            // a perfectly good directory.
+            if (result_dir.*) |current| {
+                if (current.path != null and std.mem.eql(u8, current.path.?, path)) continue;
+            }
             if (builtin.target.os.tag == .wasi) {
                 // TODO The path could be a subdirectory of a preopen directory
                 const resource = manager.wasi_preopens.get(path) orelse {
                     log.warn("failed to resolve '{s}' WASI preopen", .{path});
                     opt_path.* = null;
+                    swapResolvedDirectory(result_dir, null, io);
                     continue;
                 };
                 switch (resource) {
                     .dir => |dir| {
-                        result_dir.* = .{ .handle = dir, .path = path };
+                        swapResolvedDirectory(result_dir, .{ .handle = dir, .path = path }, io);
                         continue;
                     },
                     .file => {
                         log.err("failed to resolve {s} directory '{s}': {}", .{ name, path, std.Io.File.OpenError.NotDir });
                         opt_path.* = null;
+                        swapResolvedDirectory(result_dir, null, io);
                         continue;
                     },
                 }
@@ -346,10 +414,11 @@ pub const Manager = struct {
                     else => {
                         log.err("failed to {t} {s} directory '{s}': {}", .{ action, name, path, err });
                         opt_path.* = null;
+                        swapResolvedDirectory(result_dir, null, io);
                         continue;
                     },
                 };
-                result_dir.* = .{ .handle = dir, .path = path };
+                swapResolvedDirectory(result_dir, .{ .handle = dir, .path = path }, io);
                 continue;
             }
             comptime unreachable;
@@ -362,7 +431,31 @@ pub const Manager = struct {
                 manager.bss_check = .failure_self_exe_path_null;
                 break :bss_check;
             }
-            manager.bss_check = if (@import("../build_system_support/version_support.zig").isBuildSystemSupported(zig_info.version)) .success else .failure_unsupported_zig_version;
+            if (!@import("../build_system_support/version_support.zig").isBuildSystemSupported(zig_info.version)) {
+                manager.bss_check = .failure_unsupported_zig_version;
+                break :bss_check;
+            }
+            // The runtime zig writes the configuration cache with its own
+            // std; this build reads it with the vendored one. The fingerprint
+            // probe measures the two layouts; equal means the cache is safe
+            // to read across. Without a resolvable std directory or a global
+            // cache directory there is nowhere to stage the probe, so the
+            // semver verdict stands (fail open).
+            const global_cache_dir = manager.global_cache_dir orelse break :bss_check;
+            const zig_lib_dir = zig_info.env.lib_dir orelse break :bss_check;
+            manager.bss_check = switch (try @import("../build_system_support/config_format_check.zig").check(
+                io,
+                arena,
+                .{
+                    .zig_exe_path = zig_info.path,
+                    .zig_lib_dir = zig_lib_dir,
+                    .zig_version = zig_info.version,
+                    .global_cache_dir = global_cache_dir,
+                },
+            )) {
+                .match, .unverified => .success,
+                .mismatch => .failure_unsupported_config_format,
+            };
         }
 
         if (settings.builtin_path == null) blk: {
@@ -410,7 +503,11 @@ pub const Manager = struct {
 
         var did_change: DidChange = .{};
 
-        inline for (comptime std.meta.fieldNames(Default), comptime std.meta.fieldTypes(Default)) |field_name, field_type| {
+        inline for (
+            comptime std.meta.fieldNames(Default),
+            comptime std.meta.fieldTypes(Default),
+            0..,
+        ) |field_name, field_type, field_index| {
             const old_value = &@field(manager.settings, field_name);
             const new_value = @field(settings, field_name);
 
@@ -418,6 +515,20 @@ pub const Manager = struct {
             @field(did_change, field_name) = !is_eql;
 
             if (!is_eql) {
+                // Every change logs its full transition: the old value is the
+                // previously resolved value, the declared default on a field's
+                // first change.
+                const source = if (winning_sources[field_index]) |tag| switch (tag) {
+                    .frontend => "file",
+                    .lsp_initialization => "init",
+                    .lsp_configuration => "workspace",
+                } else "derived";
+                logkv.info(log, "changed", .{
+                    .source = source,
+                    .field = field_name,
+                    .old = old_value.*,
+                    .new = new_value,
+                });
                 old_value.* = try option.dupe(field_type, new_value, arena_allocator.allocator());
             }
         }
@@ -433,16 +544,19 @@ pub const Manager = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         settings: *Default,
+        previous: *const Default,
         messages: *std.ArrayList([]const u8),
     ) error{ Canceled, OutOfMemory }!void {
         if (builtin.os.tag == .wasi) return;
 
         var values: [file_system_settings.len]*?[]const u8 = undefined;
-        inline for (file_system_settings, &values) |file_setting, *value| {
+        var prev_values: [file_system_settings.len]*const ?[]const u8 = undefined;
+        inline for (file_system_settings, &values, &prev_values) |file_setting, *value, *prev_value| {
             value.* = &@field(settings, file_setting.name);
+            prev_value.* = &@field(previous, file_setting.name);
         }
 
-        for (file_system_settings, &values) |file_setting, value| {
+        for (file_system_settings, &values, &prev_values) |file_setting, value, prev_value| {
             const is_ok = if (value.*) |path| ok: {
                 // Convert `""` to `null`
                 if (path.len == 0) {
@@ -453,8 +567,7 @@ pub const Manager = struct {
 
                 if (!std.fs.path.isAbsolute(path)) {
                     try messages.ensureUnusedCapacity(allocator, 1);
-                    messages.appendAssumeCapacity(try std.fmt.allocPrint(
-                        allocator,
+                    messages.appendAssumeCapacity(try allocator.print(
                         "setting '{s}': expected absolute path but got '{s}'",
                         .{ file_setting.name, path },
                     ));
@@ -468,8 +581,7 @@ pub const Manager = struct {
                             else => {
                                 if (file_setting.is_accessible) {
                                     try messages.ensureUnusedCapacity(allocator, 1);
-                                    messages.appendAssumeCapacity(try std.fmt.allocPrint(
-                                        allocator,
+                                    messages.appendAssumeCapacity(try allocator.print(
                                         "setting '{s}': invalid file path '{s}': {}",
                                         .{ file_setting.name, path, err },
                                     ));
@@ -484,8 +596,7 @@ pub const Manager = struct {
                             error.Canceled => return error.Canceled,
                             else => {
                                 try messages.ensureUnusedCapacity(allocator, 1);
-                                messages.appendAssumeCapacity(try std.fmt.allocPrint(
-                                    allocator,
+                                messages.appendAssumeCapacity(try allocator.print(
                                     "setting '{s}': failed to access '{s}': {}",
                                     .{ file_setting.name, path, err },
                                 ));
@@ -495,8 +606,7 @@ pub const Manager = struct {
                         switch (stat.kind) {
                             .directory => {
                                 try messages.ensureUnusedCapacity(allocator, 1);
-                                messages.appendAssumeCapacity(try std.fmt.allocPrint(
-                                    allocator,
+                                messages.appendAssumeCapacity(try allocator.print(
                                     "setting '{s}': expected file path but '{s}' is a directory",
                                     .{ file_setting.name, path },
                                 ));
@@ -515,8 +625,7 @@ pub const Manager = struct {
                             else => {
                                 if (file_setting.is_accessible) {
                                     try messages.ensureUnusedCapacity(allocator, 1);
-                                    messages.appendAssumeCapacity(try std.fmt.allocPrint(
-                                        allocator,
+                                    messages.appendAssumeCapacity(try allocator.print(
                                         "setting '{s}': invalid directory path '{s}': {}",
                                         .{ file_setting.name, path, err },
                                     ));
@@ -536,8 +645,7 @@ pub const Manager = struct {
                         switch (stat.kind) {
                             .file => {
                                 try messages.ensureUnusedCapacity(allocator, 1);
-                                messages.appendAssumeCapacity(try std.fmt.allocPrint(
-                                    allocator,
+                                messages.appendAssumeCapacity(try allocator.print(
                                     "setting '{s}': expected directory path but '{s}' is a file",
                                     .{ file_setting.name, path },
                                 ));
@@ -548,423 +656,50 @@ pub const Manager = struct {
                             // what about symlinks?
                             else => {},
                         }
+                        if (file_setting.required_child) |subpath| {
+                            dir.access(io, subpath, .{}) catch |err| switch (err) {
+                                error.Canceled => return error.Canceled,
+                                else => {
+                                    try messages.ensureUnusedCapacity(allocator, 1);
+                                    messages.appendAssumeCapacity(try allocator.print(
+                                        "setting '{s}': '{s}' is not a Zig library root: missing '{s}'",
+                                        .{ file_setting.name, path, subpath },
+                                    ));
+                                    break :ok false;
+                                },
+                            };
+                        }
                         break :ok true;
                     },
                 }
             } else true;
 
             if (!is_ok) {
-                value.* = null;
+                // A rejected value falls back to the previously resolved one:
+                // it passed validation before and its resolved directory is
+                // still installed, so the server keeps working while the
+                // message tells the client the setting is wrong. With no
+                // previous value the path stays null, leaving the gap-fills
+                // (zig env, PATH search) to re-derive it.
+                value.* = prev_value.*;
             }
         }
     }
 };
 
-/// Helper functions to manage a single setting.
-pub const option = struct {
-    fn free(comptime T: type, value: T, allocator: std.mem.Allocator) void {
-        const val = switch (@typeInfo(T)) {
-            .optional => if (value) |val| val else return,
-            else => value,
-        };
-        switch (@typeInfo(@TypeOf(val))) {
-            .pointer => switch (@TypeOf(val)) {
-                []const []const u8 => {
-                    for (val) |str| allocator.free(str);
-                    allocator.free(val);
-                },
-                []const u8 => allocator.free(val),
-                else => comptime unreachable,
-            },
-            .bool, .int, .float, .@"enum" => {},
-            else => comptime unreachable,
-        }
+/// Installs `new` (or null) as the resolved directory, closing the previous
+/// handle when this build owns it. Every `resolveSettings` path is a
+/// serialized dispatch that drains in-flight workers first, and the store's
+/// copy is only swapped after resolution returns, so no reader can still hold
+/// the old handle. On WASI the handles belong to preopens and are never
+/// closed here.
+fn swapResolvedDirectory(
+    result_dir: *?std.Build.Cache.Directory,
+    new: ?std.Build.Cache.Directory,
+    io: std.Io,
+) void {
+    if (result_dir.*) |old| {
+        if (builtin.target.os.tag != .wasi) old.handle.close(io);
     }
-
-    fn dupe(comptime T: type, value: T, allocator: std.mem.Allocator) error{OutOfMemory}!T {
-        const val = switch (@typeInfo(T)) {
-            .optional => if (value) |val| val else return null,
-            else => value,
-        };
-        switch (@TypeOf(val)) {
-            []const []const u8 => {
-                const copy = try allocator.alloc([]const u8, val.len);
-                @memset(copy, "");
-                errdefer {
-                    for (copy) |str| allocator.free(str);
-                    allocator.free(copy);
-                }
-                for (copy, val) |*duped, original| duped.* = try allocator.dupe(u8, original);
-                return copy;
-            },
-            []const u8 => return try allocator.dupe(u8, val),
-            else => return val,
-        }
-    }
-
-    fn eql(comptime T: type, a: T, b: T) bool {
-        const a_val, const b_val = switch (@typeInfo(T)) {
-            .optional => blk: {
-                if (a == null and b == null) return true;
-                if ((a == null) != (b == null)) return false;
-                break :blk .{ a.?, b.? };
-            },
-            else => .{ a, b },
-        };
-
-        switch (@TypeOf(a_val)) {
-            []const []const u8 => {
-                if (a_val.len != b_val.len) return false;
-                for (a_val, b_val) |a_elem, b_elem| if (!std.mem.eql(u8, a_elem, b_elem)) return false;
-                return true;
-            },
-            []const u8 => return std.mem.eql(u8, a_val, b_val),
-            else => return a_val == b_val,
-        }
-    }
-};
-
-pub const FileSettingInfo = struct {
-    name: []const u8,
-    kind: enum { file, directory },
-    is_accessible: bool,
-};
-
-/// A list of settings that represent file system paths.
-pub const file_system_settings: []const FileSettingInfo = &.{
-    .{ .name = "zig_exe_path", .kind = .file, .is_accessible = true },
-    .{ .name = "builtin_path", .kind = .file, .is_accessible = true },
-    .{ .name = "zig_lib_path", .kind = .directory, .is_accessible = true },
-    .{ .name = "global_cache_path", .kind = .directory, .is_accessible = false },
-};
-
-comptime {
-    skip: for (std.meta.fieldNames(Default)) |field_name| {
-        @setEvalBranchQuota(2_000);
-        if (std.mem.find(u8, field_name, "path") == null) continue;
-
-        for (file_system_settings) |file_setting| {
-            if (std.mem.eql(u8, file_setting.name, field_name)) continue :skip;
-        }
-
-        @compileError(std.fmt.comptimePrint(
-            \\setting '{s}' contains the word 'path'.
-            \\Please add setting validation checks below if necessary.
-            \\If not necessary, just add a check above to ignore this error.
-            \\
-        , .{field_name}));
-    }
-}
-
-/// The same struct as `Default` but every field is optional.
-pub const UnresolvedSettings = blk: {
-    const struct_info: std.lang.Type.Struct = @typeInfo(Default).@"struct";
-    var field_types: [struct_info.field_names.len]type = undefined;
-    var field_attrs: [struct_info.field_names.len]std.lang.Type.Struct.FieldAttributes = undefined;
-    for (&field_types, &field_attrs, struct_info.field_types) |*ty, *attr, field_type| {
-        ty.* = if (@typeInfo(field_type) != .optional) ?field_type else field_type;
-        attr.* = .{ .default_value_ptr = &@as(ty.*, null) };
-    }
-    break :blk @Struct(.auto, null, std.meta.fieldNames(Default), &field_types, &field_attrs);
-};
-
-/// A packed struct where every field name is copied from `Default` but the field type is `bool`.
-pub const DidChange = @Struct(
-    .@"bitpack",
-    null,
-    std.meta.fieldNames(Default),
-    &@splat(bool),
-    &@splat(.{ .default_value_ptr = &false }),
-);
-
-// TODO
-
-const Result = union(enum) {
-    success: struct {
-        values: Default,
-        arena: std.heap.ArenaAllocator.State,
-        /// path of the settings file
-        path: []const u8,
-    },
-    failure: struct {
-        /// `null` indicates that the error has already been logged
-        error_bundle: ?std.zig.ErrorBundle,
-
-        pub fn toMessage(self: @This(), allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-            const error_bundle = self.error_bundle orelse return null;
-            var aw: std.Io.Writer.Allocating = .init(allocator);
-            defer aw.deinit();
-            error_bundle.renderToWriter(.{}, &aw.writer) catch |err| switch (err) {
-                error.WriteFailed => return error.OutOfMemory,
-            };
-            return try aw.toOwnedSlice();
-        }
-    },
-    not_found,
-
-    pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            .success => |*settings_with_path| {
-                settings_with_path.arena.promote(allocator).deinit();
-                allocator.free(settings_with_path.path);
-            },
-            .failure => |*payload| {
-                if (payload.error_bundle) |*error_bundle| error_bundle.deinit(allocator);
-            },
-            .not_found => {},
-        }
-    }
-};
-
-fn loadFromFile(io: std.Io, allocator: std.mem.Allocator, file_path: []const u8) error{ Canceled, OutOfMemory }!Result {
-    const file_buf = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return .not_found,
-        error.Canceled, error.OutOfMemory => |e| return e,
-        else => {
-            log.warn("failed to read settings file: {}", .{err});
-            return .{ .failure = .{ .error_bundle = null } };
-        },
-    };
-    defer allocator.free(file_buf);
-
-    const parse_options: std.json.ParseOptions = .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    };
-    var parse_diagnostics: std.json.Diagnostics = .{};
-
-    var scanner: std.json.Scanner = .initCompleteInput(allocator, file_buf);
-    defer scanner.deinit();
-    scanner.enableDiagnostics(&parse_diagnostics);
-
-    var arena_allocator: std.heap.ArenaAllocator = .init(allocator);
-    errdefer arena_allocator.deinit();
-
-    @setEvalBranchQuota(10000);
-    const settings = std.json.parseFromTokenSourceLeaky(
-        Default,
-        arena_allocator.allocator(),
-        &scanner,
-        parse_options,
-    ) catch |err| {
-        var eb: std.zig.ErrorBundle.Wip = try .init(allocator);
-        errdefer eb.deinit();
-
-        const src_path = try eb.addString(file_path);
-        const msg = try eb.addString(@errorName(err));
-
-        const src_loc = try eb.addSourceLocation(.{
-            .src_path = src_path,
-            .line = @intCast(parse_diagnostics.getLine()),
-            .column = @intCast(parse_diagnostics.getColumn()),
-            .span_start = @intCast(parse_diagnostics.getByteOffset()),
-            .span_main = @intCast(parse_diagnostics.getByteOffset()),
-            .span_end = @intCast(parse_diagnostics.getByteOffset()),
-        });
-        try eb.addRootErrorMessage(.{
-            .msg = msg,
-            .src_loc = src_loc,
-        });
-
-        return .{ .failure = .{ .error_bundle = try eb.toOwnedBundle("") } };
-    };
-
-    return .{ .success = .{
-        .values = settings,
-        .arena = arena_allocator.state,
-        .path = try allocator.dupe(u8, file_path),
-    } };
-}
-
-pub fn loadFromSystem(io: std.Io, allocator: std.mem.Allocator, environ_map: *const std.process.Environ.Map) error{ Canceled, OutOfMemory }!Result {
-    if (builtin.target.os.tag == .wasi) return .not_found;
-
-    for (
-        [_]known_folders.KnownFolder{ .local_configuration, .global_configuration },
-    ) |folder| {
-        const folder_path = try known_folders.getPath(io, allocator, environ_map, folder) orelse continue;
-        defer allocator.free(folder_path);
-
-        for ([_][]const u8{
-            "zls",
-            "",
-        }) |sub| {
-            const settings_file_path = try std.fs.path.join(allocator, &.{ folder_path, sub, "zls.json" });
-            defer allocator.free(settings_file_path);
-
-            const result = try loadFromFile(io, allocator, settings_file_path);
-            switch (result) {
-                .success, .failure => return result,
-                .not_found => continue,
-            }
-        }
-    }
-
-    return .not_found;
-}
-const Server = @import("../server/Server.zig");
-const jsonrpc = @import("../server/transport.zig");
-const DocumentStore = @import("../documents/DocumentStore.zig");
-const build_options = @import("build_options");
-const build_system_support = @import("../build_system_support/protocol.zig");
-const autofix = @import("../features/autofix.zig");
-const BuildOnSaveSupport = build_system_support.BuildOnSaveSupport;
-
-pub fn resolveSettings(server: *Server) error{ Canceled, OutOfMemory }!void {
-    var result = try server.settings_manager.resolveSettings(server.allocator);
-    defer result.deinit(server.allocator);
-
-    for (result.messages) |msg| {
-        jsonrpc.showMessage(server, .Error, "{s}", .{msg});
-    }
-
-    inline for (comptime std.meta.fieldNames(Default)) |field_name| {
-        if (@field(result.did_change, field_name)) {
-            const new_value = @field(server.settings_manager.settings, field_name);
-            log.info("$ {s} -> [{f}]", .{ field_name, std.json.fmt(new_value, .{}) });
-        }
-    }
-
-    const new_zig_exe_path: bool = result.did_change.zig_exe_path;
-    const new_zig_lib_path: bool = result.did_change.zig_lib_path;
-    // const new_enable_build_on_save: bool = result.did_change.enable_build_on_save;
-    // const new_build_on_save_args: bool = result.did_change.build_on_save_args;
-    const new_force_autofix: bool = result.did_change.force_autofix;
-    const disable_compilations_did_change: bool = result.did_change.disable_compilations;
-
-    server.document_store.settings = Server.createResolvedSettings(server.settings_manager);
-
-    // if (BuildOnSaveSupport.isSupportedComptime() and
-    //     // If the client supports the `workspace/configuration` request, defer
-    //     // build on save initialization until after we have received workspace
-    //     // configuration from the server
-    //     (!server.client_capabilities.supports_configuration or server.status == .initialized))
-    // {
-    //     const should_restart =
-    //         new_zig_exe_path or
-    //         new_zig_lib_path or
-    //         new_build_runner_path or
-    //         new_enable_build_on_save or
-    //         new_build_on_save_args;
-
-    //     for (server.workspaces.values()) |workspace| {
-    //         try workspace.refreshBuildOnSave(.{
-    //             .server = server,
-    //             .restart = should_restart,
-    //         });
-    //     }
-    // }
-
-    if (server.status == .initialized and DocumentStore.supports_build_system) {
-        if (new_zig_exe_path or new_zig_lib_path) {
-            // Snapshot under the store mutex: `wait_group` workers can insert
-            // into `build_files` (build-file loads) while this loop runs.
-            var build_file_uris = try server.document_store.snapshotBuildFileUris(server.allocator);
-            defer build_file_uris.deinit(server.allocator);
-            for (build_file_uris.items) |build_file_uri| {
-                server.document_store.invalidateBuildFile(build_file_uri);
-            }
-            // for (server.workspaces.values()) |wrkspc| {
-            //     wrkspc.configuration.reload(server, wrkspc) catch |err| {
-            //         std.log.err("Failed to reload configuration for workspace {q} : {t}", .{ wrkspc.uri, err });
-            //     };
-            // }
-        }
-        if (disable_compilations_did_change) {
-            for (server.workspaces.values()) |wrkspc| {
-                const bld_doc_uri = wrkspc.buildFileUri() orelse continue;
-                const bld_doc = server.document_store.getBuildFile(bld_doc_uri) orelse continue;
-                try bld_doc.triggerRedoCompilation(&server.document_store);
-            }
-        }
-    }
-
-    if (server.status == .initialized and
-        (new_zig_exe_path or new_zig_lib_path) and
-        server.client_capabilities.supports_publish_diagnostics)
-    {
-        // Snapshot under the store mutex: `wait_group` workers can insert into
-        // `handles` (lazy loads) while diagnostics are regenerated below.
-        var handles_snapshot = try server.document_store.snapshotHandles(server.allocator);
-        defer handles_snapshot.deinit(server.allocator);
-        for (handles_snapshot.items) |handle| {
-            if (!handle.isLspSynced()) continue;
-            server.generateDiagnostics(handle);
-        }
-    }
-
-    // <---------------------------------------------------------->
-    //  don't modify settings after here, only show messages
-    // <---------------------------------------------------------->
-
-    check: {
-        if (!std.process.can_spawn) break :check;
-        if (server.status != .initialized) break :check;
-
-        // TODO there should a way to suppress this message
-        if (server.settings_manager.zig_info == null) {
-            jsonrpc.showMessage(server, .Warning, "The `zig` executable could not be found.", .{});
-        } else if (server.settings_manager.zig_lib_dir == null) {
-            jsonrpc.showMessage(server, .Warning, "The Zig standard library directory could not be resolved.", .{});
-        }
-    }
-
-    check: {
-        if (server.status != .initialized) break :check;
-
-        switch (server.settings_manager.bss_check) {
-            .pending, .success => break :check,
-            .failure_self_exe_path_null => {
-                jsonrpc.showMessage(
-                    server,
-                    .Warning,
-                    "Zigscient: build system: could not determine the path to the server executable; build-system support is unavailable.",
-                    .{},
-                );
-            },
-            .failure_unsupported_zig_version => {
-                const zig_version = server.settings_manager.zig_info.?.version;
-
-                jsonrpc.showMessage(
-                    server,
-                    .Warning,
-                    "Zigscient: build system: unsupported Zig version `{f}`. Minimum supported Zig version is {q}.",
-                    .{ zig_version, build_options.minimum_runtime_zig_version_string },
-                );
-            },
-        }
-    }
-
-    if (server.settings_manager.settings.enable_build_on_save orelse false) {
-        if (!BuildOnSaveSupport.isSupportedComptime()) {
-            // This message is not very helpful but it relatively uncommon to happen anyway.
-            log.info("'enable_build_on_save' is ignored because build-on-save is not supported by this build of the server", .{});
-        } else if (server.status == .initialized and (server.settings_manager.settings.zig_exe_path == null or server.settings_manager.zig_lib_dir == null)) {
-            log.warn("'enable_build_on_save' is ignored because Zig could not be found", .{});
-        } else if (server.status == .initialized and !server.client_capabilities.supports_publish_diagnostics) {
-            log.warn("'enable_build_on_save' is ignored because it is not supported by {s}", .{server.client_capabilities.client_name orelse "your editor"});
-        } else if (server.status == .initialized and server.settings_manager.bss_check != .success) {
-            log.warn("'enable_build_on_save' is ignored because the Build System check failed", .{});
-        } else if (server.status == .initialized and server.settings_manager.zig_info != null) {
-            switch (BuildOnSaveSupport.isSupportedRuntime(server.settings_manager.zig_info.?.version)) {
-                .supported => {},
-                .invalid_linux_kernel_version => |*utsname_release| log.warn("build-on-save cannot run in watch mode because the Linux version '{s}' could not be parsed", .{std.mem.sliceTo(utsname_release, 0)}),
-                .unsupported_linux_kernel_version => |kernel_version| log.warn("build-on-save cannot run in watch mode because it is not supported by Linux '{f}' (requires at least {f})", .{ kernel_version, BuildOnSaveSupport.minimum_linux_version }),
-                .unsupported_zig_version => log.warn("build-on-save cannot run in watch mode because it is not supported on {t} with Zig {f} (requires ≥ {f})", .{ builtin.os.tag, server.settings_manager.zig_info.?.version, BuildOnSaveSupport.minimum_zig_version }),
-                .unsupported_os => log.warn("build-on-save cannot run in watch mode because it is not supported on {t}", .{builtin.os.tag}),
-            }
-        }
-    }
-
-    if (new_force_autofix) {
-        switch (autofix.workaround(server.featureContext(server.allocator))) {
-            .none => {},
-            .unavailable => {
-                log.warn("`force_autofix` is ignored because it is not supported by {s}", .{server.client_capabilities.client_name orelse "your editor"});
-            },
-            .on_save, .will_save_wait_until => |workaround| {
-                log.info("autofix workaround enabled: '{t}'", .{workaround});
-            },
-        }
-    }
+    result_dir.* = new;
 }

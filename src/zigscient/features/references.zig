@@ -1,6 +1,7 @@
 //! LSP entry point and implementation for [`textDocument/references`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_references)
 
 const std = @import("std");
+const assert = std.safety.assert;
 const Ast = std.zig.Ast;
 
 const FeatureContext = @import("FeatureContext.zig");
@@ -23,7 +24,7 @@ fn labelReferences(
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    std.debug.assert(decl.decl == .label); // use `symbolReferences` instead
+    assert(decl.decl == .label); // use `symbolReferences` instead
     const handle = decl.handle;
     const tree = &handle.tree;
 
@@ -260,7 +261,7 @@ fn gatherReferences(
     defer handles_snapshot.deinit(allocator);
 
     for (handles_snapshot.items) |handle| {
-        if (skip_std_references and std.mem.indexOf(u8, handle.uri, "std") != null) {
+        if (skip_std_references and std.mem.find(u8, handle.uri, "std") != null) {
             if (!include_decl or !std.mem.eql(u8, handle.uri, curr_handle.uri))
                 continue;
         }
@@ -304,7 +305,7 @@ fn symbolReferences(
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    std.debug.assert(decl_handle.decl != .label); // use `labelReferences` instead
+    assert(decl_handle.decl != .label); // use `labelReferences` instead
 
     const doc_scope = try decl_handle.handle.getDocumentScope();
     const source_index = decl_handle.handle.tree.tokenStart(decl_handle.nameToken());
@@ -617,7 +618,7 @@ pub fn callsiteReferences(
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    std.debug.assert(decl_handle.decl == .ast_node);
+    assert(decl_handle.decl == .ast_node);
 
     var builder = CallBuilder{
         .allocator = allocator,
@@ -742,7 +743,7 @@ pub fn generalReferencesHandler(ctx: FeatureContext, request: GeneralReferencesR
 
     switch (request) {
         .rename => |rename| {
-            const escaped_rename = try std.fmt.allocPrint(arena, "{f}", .{std.zig.fmtId(rename.newName)});
+            const escaped_rename = try arena.print("{f}", .{std.zig.fmtId(rename.newName)});
             var changes: std.array_hash_map.String(std.ArrayList(types.TextEdit)) = .empty;
 
             for (locations.items) |loc| {

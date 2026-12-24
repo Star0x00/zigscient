@@ -13,7 +13,7 @@ const autofix = @import("../features/autofix.zig");
 const request_ids = @import("../util/request_ids.zig");
 const transport = @import("transport.zig");
 
-const log = std.log.scoped(.ls_server);
+const log = std.log.scoped(.ls_documents);
 
 pub fn openDocumentHandler(server: *Server, _: std.mem.Allocator, notification: types.TextDocument.DidOpenParams) Error!void {
     server.assertLoopThread();
@@ -75,8 +75,7 @@ pub fn changeDocumentHandler(server: *Server, _: std.mem.Allocator, notification
 /// `textDocument/didOpen` for its open buffers.
 fn failFastOnDesync(server: *Server, method: []const u8, uri: []const u8, err: anyerror) noreturn {
     log.err("failed to apply '{s}' for '{s}': {}; document is out of sync with the client, exiting", .{ method, uri, err });
-    transport.showMessage(
-        server,
+    server.showMessage(
         .Error,
         "Zigscient lost sync with the editor buffer and must restart. If the language server does not restart automatically, reload the window.",
         .{},
@@ -90,9 +89,9 @@ pub fn saveDocumentHandler(server: *Server, arena: std.mem.Allocator, notificati
 
     if (DocumentStore.supports_build_system) {
         if (DocumentStore.isBuildFile(uri)) {
-            server.document_store.invalidateBuildFile(uri);
+            server.document_store.invalidateBuildFile(uri, .did_save);
         } else if (DocumentStore.isBuildZonFile(uri)) {
-            if (server.document_store.getBuildFile(uri[0 .. uri.len - 4])) |bf| server.document_store.invalidateBuildFile(bf.flat_uri);
+            if (server.document_store.getBuildFile(uri[0 .. uri.len - 4])) |bf| server.document_store.invalidateBuildFile(bf.flat_uri, .did_save);
         }
     }
 
@@ -103,8 +102,8 @@ pub fn saveDocumentHandler(server: *Server, arena: std.mem.Allocator, notificati
         var workspace_edit: types.WorkspaceEdit = .{ .changes = .{} };
         try workspace_edit.changes.?.map.putNoClobber(arena, uri, try text_edits.toOwnedSlice(arena));
 
-        const json_message = try transport.sendToClientRequest(
-            server,
+        try transport.sendToClientRequest(
+            &server.channel,
             .{ .string = request_ids.apply_edit },
             "workspace/applyEdit",
             types.workspace.apply_workspace_edit.Params{
@@ -112,7 +111,6 @@ pub fn saveDocumentHandler(server: *Server, arena: std.mem.Allocator, notificati
                 .edit = workspace_edit,
             },
         );
-        server.allocator.free(json_message);
     }
 
     if (BuildOnSaveSupport.isSupportedComptime()) {

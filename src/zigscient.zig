@@ -39,7 +39,7 @@ fn logFn(
     Logger.log(&logger, level, scope, format, args);
 }
 
-const log = std.log.scoped(.ls_main);
+const log = std.log.scoped(.ls_start);
 
 pub const RuntimeContext = struct {
     gpa_name: []const u8,
@@ -192,6 +192,7 @@ pub fn main(init: InitMini) anyerror!u8 {
         break :sp std.fs.path.resolve(rtctx.arena, &.{ cur_path, cli_opts.argv0 }) catch null;
     };
 
+    // "Hello" + "o/": the last `o` doubles as the waver's head.
     log.info("Hello/", .{});
     log.info("", .{});
     log.info("Zigscient {s} ({t}) [gpa: {s}, io: {t}] @", .{
@@ -214,8 +215,8 @@ pub fn main(init: InitMini) anyerror!u8 {
     });
     defer server.destroy();
 
-    try settman.loadValues(server, cli_opts.settings_file_path);
-    try ls_kit.settings.resolveSettings(server);
+    try server.loadFrontendSettings(cli_opts.settings_file_path);
+    try server.resolveAndApply();
 
     // The reader lane is mandatory (D16): no reader == no server. A lane-start
     // failure is reported here as a fatal instead of being served in a degraded

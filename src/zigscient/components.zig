@@ -12,6 +12,8 @@ pub const Settings = @import("settings/Default.zig");
 pub const Server = @import("server/Server.zig");
 pub const Preopen = @import("server/Preopen.zig");
 pub const WorkspaceStore = @import("server/WorkspaceStore.zig");
+pub const Progress = @import("server/Progress.zig");
+pub const ClientChannel = @import("server/ClientChannel.zig");
 pub const capabilities = @import("server/capabilities.zig");
 pub const FeatureContext = @import("features/FeatureContext.zig");
 pub const documents = @import("server/documents.zig");
@@ -28,9 +30,11 @@ pub const Maker = @import("Maker");
 pub const ast = @import("analysis/ast.zig");
 pub const asta = @import("analysis/pool/pool.zig");
 pub const settings = @import("settings/manager.zig");
+pub const settings_helpers = @import("settings/helpers.zig");
 pub const compiler_args = @import("util/compiler_args.zig");
 pub const diff = @import("util/diff.zig");
 pub const offsets = @import("util/offsets.zig");
+pub const logkv = @import("util/logkv.zig");
 pub const request_ids = @import("util/request_ids.zig");
 pub const snippets = @import("features/snippets.zig");
 pub const uri_util = @import("util/uri.zig");
@@ -47,6 +51,7 @@ pub const references = @import("features/references.zig");
 pub const selection_range = @import("features/selection_range.zig");
 pub const semantic_tokens = @import("features/semantic_tokens.zig");
 pub const signature_help = @import("features/signature_help.zig");
+pub const config_format_check = @import("build_system_support/config_format_check.zig");
 
 pub const lsp = @import("lsp");
 
@@ -56,4 +61,6 @@ comptime {
 
     std.testing.refAllDecls(@import("build_system_support/version_support.zig"));
     std.testing.refAllDecls(@import("build_system_support/protocol.zig"));
+    std.testing.refAllDecls(@import("build_system_support/config_format_probe.zig"));
+    std.testing.refAllDecls(@import("build_system_support/config_format_check.zig"));
 }

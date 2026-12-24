@@ -21,7 +21,7 @@ const InternPool = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const expect = std.testing.expect;
 const expectFmt = std.testing.expectFmt;
 const Io = std.Io;
@@ -119,11 +119,11 @@ pub const Key = union(enum) {
     pub const Function = struct {
         args: Index.Slice,
         /// zig only lets the first 32 arguments be `comptime`
-        args_is_comptime: std.StaticBitSet(32) = .empty,
+        args_is_comptime: std.bit_set.Static(32) = .empty,
         /// zig only lets the first 32 arguments be generic
-        args_is_generic: std.StaticBitSet(32) = .empty,
+        args_is_generic: std.bit_set.Static(32) = .empty,
         /// zig only lets the first 32 arguments be `noalias`
-        args_is_noalias: std.StaticBitSet(32) = .empty,
+        args_is_noalias: std.bit_set.Static(32) = .empty,
         return_type: Index,
         flags: Flags = .{},
 
@@ -1565,7 +1565,7 @@ fn addExtra(ip: *InternPool, comptime T: type, extra: T) Allocator.Error!u32 {
 
             u32,
             i32,
-            std.StaticBitSet(32),
+            std.bit_set.Static(32),
             Key.Pointer.Flags,
             Key.Pointer.PackedOffset,
             Key.Function.Flags,
@@ -1606,7 +1606,7 @@ fn extraData(ip: *const InternPool, comptime T: type, index: u32) T {
 
             u32,
             i32,
-            std.StaticBitSet(32),
+            std.bit_set.Static(32),
             Key.Pointer.Flags,
             Key.Pointer.PackedOffset,
             Key.Function.Flags,
@@ -3165,7 +3165,7 @@ pub fn isUnknown(ip: *InternPool, index: Index) bool {
 }
 
 pub fn isUnknownDeep(ip: *InternPool, index: Index) Allocator.Error!bool {
-    var set: std.AutoHashMapUnmanaged(Index, void) = .empty;
+    var set: std.hash_map.Auto(Index, void) = .empty;
     defer set.deinit(ip.gpa);
     return try ip.isUnknownDeepInternal(index, &set);
 }
@@ -3173,7 +3173,7 @@ pub fn isUnknownDeep(ip: *InternPool, index: Index) Allocator.Error!bool {
 fn isUnknownDeepInternal(
     ip: *InternPool,
     index: Index,
-    set: *std.AutoHashMapUnmanaged(Index, void),
+    set: *std.hash_map.Auto(Index, void),
 ) Allocator.Error!bool {
     const gop = try set.getOrPut(ip.gpa, index);
     if (gop.found_existing) return false;
@@ -4429,7 +4429,7 @@ test "float value" {
     const f80_value = try ip.get(.{ .float_80_value = 2.0 });
     const f128_value = try ip.get(.{ .float_128_value = 2.75 });
 
-    const f32_snan_value = try ip.get(.{ .float_32_value = std.math.snan(f32) });
+    const f32_snan_value = try ip.get(.{ .float_32_value = std.math.float.snan(f32) });
     const f32_qnan_value = try ip.get(.{ .float_32_value = std.math.nan(f32) });
 
     const f32_inf_value = try ip.get(.{ .float_32_value = std.math.inf(f32) });
@@ -4721,9 +4721,9 @@ test "function type" {
         .return_type = .bool_type,
     } });
 
-    var args_is_comptime: std.StaticBitSet(32) = .empty;
+    var args_is_comptime: std.bit_set.Static(32) = .empty;
     args_is_comptime.set(0);
-    var args_is_noalias: std.StaticBitSet(32) = .empty;
+    var args_is_noalias: std.bit_set.Static(32) = .empty;
     args_is_noalias.set(1);
 
     const @"fn(comptime type, noalias i32) type" = try ip.get(.{ .function_type = .{
@@ -4946,7 +4946,7 @@ test "test thread safety of InternPool" {
 
     try std.testing.expectEqual(index_start + size, ip.map.count());
 
-    var found: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, size);
+    var found: std.bit_set.Dynamic = try .initEmpty(gpa, size);
     defer found.deinit(gpa);
 
     // test that every value is in the InternPool

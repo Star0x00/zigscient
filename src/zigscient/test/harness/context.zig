@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.safety.assert;
 const ls_kit = @import("ls-kit");
 const builtin = @import("builtin");
 const test_options = @import("test_options");
@@ -8,7 +9,7 @@ const types = ls_kit.lsp.types;
 const io = std.testing.io;
 const allocator = std.testing.allocator;
 
-const default_settings: ls_kit.settings.UnresolvedSettings = .{
+const default_settings: ls_kit.settings_helpers.UnresolvedSettings = .{
     .semantic_tokens = .full,
     .prefer_ast_check_as_child_process = false,
     .inlay_hints_exclude_single_argument = false,
@@ -29,9 +30,9 @@ fn ensureSettingsManager() !*ls_kit.settings.Manager {
         if (builtin.target.os.tag != .wasi) {
             const cwd = try std.process.currentPathAlloc(io, allocator);
             defer allocator.free(cwd);
-            settings.zig_exe_path = try std.fs.path.resolve(allocator, &.{ cwd, test_options.zig_exe_path });
-            settings.zig_lib_path = try std.fs.path.resolve(allocator, &.{ cwd, test_options.zig_lib_path });
-            settings.global_cache_path = try std.fs.path.resolve(allocator, &.{ cwd, test_options.global_cache_path });
+            settings.zig_exe_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, test_options.zig_exe_path });
+            settings.zig_lib_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, test_options.zig_lib_path });
+            settings.global_cache_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, test_options.global_cache_path });
         }
 
         const environ_map = try cached_settings_arena.allocator().create(std.process.Environ.Map);
@@ -56,11 +57,11 @@ pub fn createServerWithIo(server_io: std.Io, transport: ?*ls_kit.lsp.Transport) 
     });
     errdefer server.destroy();
 
-    std.debug.assert(server.settings_manager.zig_lib_dir != null);
-    std.debug.assert(server.document_store.settings.zig_lib_dir != null);
+    assert(server.settings_manager.zig_lib_dir != null);
+    assert(server.document_store.settings.zig_lib_dir != null);
 
-    std.debug.assert(server.settings_manager.global_cache_dir != null);
-    std.debug.assert(server.document_store.settings.global_cache_dir != null);
+    assert(server.settings_manager.global_cache_dir != null);
+    assert(server.document_store.settings.global_cache_dir != null);
 
     return server;
 }
@@ -95,7 +96,7 @@ pub const Context = struct {
     pub fn deinit(self: *Context) void {
         _ = self.server.sendRequestSync(self.arena.allocator(), "shutdown", {}) catch unreachable;
         self.server.sendNotificationSync(self.arena.allocator(), "exit", {}) catch unreachable;
-        std.debug.assert(self.server.status == .exiting_success);
+        assert(self.server.status == .exiting_success);
         self.server.destroy();
         self.arena.deinit();
     }
@@ -112,8 +113,7 @@ pub const Context = struct {
         };
 
         const uri = options.uri orelse uri: {
-            const path = try std.fmt.allocPrint(
-                self.arena.allocator(),
+            const path = try self.arena.allocator().print(
                 fmt,
                 .{ self.file_id, options.mode },
             );

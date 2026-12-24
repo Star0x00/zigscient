@@ -1,6 +1,7 @@
 //! Implementation of [`textDocument/publishDiagnostics`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_publishDiagnostics)
 
 const std = @import("std");
+const assert = std.safety.assert;
 const hooks_mod = @import("../hooks.zig");
 const Ast = std.zig.Ast;
 const log = std.log.scoped(.ls_diagnostics);
@@ -99,7 +100,7 @@ pub fn generateOptionalDiagnostics(
         );
     }
 
-    std.debug.assert(ctx.client_capabilities.supports_publish_diagnostics);
+    assert(ctx.client_capabilities.supports_publish_diagnostics);
     ctx.diagnostics_collection.publishDiagnostics() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => log.err("failed to publish diagnostics: {}", .{err}),
@@ -133,13 +134,12 @@ pub fn generateProjectDiagnostics(
             break :proj_diags;
         };
 
-        const token = ctx.document_store.notifyProgressStart(.compilation_progress, project_root_path);
+        var guard = ctx.progress.start(.compilation_progress, project_root_path);
         // Ending the progress token is this defer's single responsibility:
-        // every exit after `notifyProgressStart` ends the token exactly once.
-        // The status defaults to failure, so a missing success marker ends the
+        // every exit after `start` ends the token exactly once. The guard's
+        // status defaults to failure, so a missing success marker ends the
         // token as a failure instead of leaving it dangling.
-        var progress_status = DocumentStore.EndStatus.failure;
-        defer if (token) |t| ctx.document_store.notifyProgressEnd(t, progress_status);
+        defer guard.end();
 
         comp.file_system_inputs.?.clearRetainingCapacity();
         compiler.Compilation.Zcu.PerThread.Id.recursive_depth = 1;
@@ -147,8 +147,11 @@ pub fn generateProjectDiagnostics(
         runUpdate(comp) catch |err| {
             switch (err) {
                 error.Canceled => return error.Canceled,
-                error.OutOfMemory => log.err("generateDiagnostics: out of memory updating compilation", .{}),
-                error.Unexpected => |e| log.err("generateDiagnostics: compilation update failed: {}", .{e}),
+                // Handled degradation: the guard ends the token as Failure
+                // and the fall-through below serves parse diagnostics, so
+                // the update failure is a warn, not an alarm.
+                error.OutOfMemory => log.warn("generateDiagnostics: out of memory updating compilation; falling back to parse diagnostics", .{}),
+                error.Unexpected => |e| log.warn("generateDiagnostics: compilation update failed: {}; falling back to parse diagnostics", .{e}),
             }
             break :proj_diags;
         };
@@ -191,7 +194,7 @@ pub fn generateProjectDiagnostics(
                 return;
             },
         };
-        progress_status = .success;
+        guard.status = .success;
         return;
     }
 
@@ -398,7 +401,7 @@ pub fn getAstCheckDiagnostics(ctx: FeatureContext, handle: *DocumentStore.Handle
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    std.debug.assert(handle.tree.errors.len == 0);
+    assert(handle.tree.errors.len == 0);
 
     switch (handle.tree.mode) {
         .zig => {
@@ -431,7 +434,7 @@ fn getErrorBundleFromAstCheck(
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    comptime std.debug.assert(std.process.can_spawn);
+    comptime assert(std.process.can_spawn);
 
     var process = std.process.spawn(io, .{
         .argv = &.{ zig_exe_path, "ast-check", "--color", "off" },
@@ -512,7 +515,7 @@ pub fn getErrorBundleFromStderr(
         const maybe_source: ?[:0]const u8 = switch (path_resolution) {
             .single_source_file => |source| source,
             .dynamic => |dynamic| source: {
-                const file_path = try std.fs.path.resolve(allocator, &.{ dynamic.base_path, src_path });
+                const file_path = try std.fs.path.resolveAlloc(allocator, &.{ dynamic.base_path, src_path });
                 defer allocator.free(file_path);
                 const file_uri = try URI.fromPath(allocator, file_path);
                 defer allocator.free(file_uri);
@@ -781,11 +784,11 @@ pub const BuildOnSave = struct {
         state.child_process.stdin = null;
 
         const term = state.child_process.wait(io) catch |err| {
-            log.warn("Failed to await zig build-on-save runner: {}", .{err});
+            log.warn("failed to await zig build-on-save runner: {}", .{err});
             return;
         };
 
-        const stderr_msg_prefix = if (stderr.bufferedLen() > 0) "and stderr:\n" else "";
+        const stderr_msg_prefix = if (stderr.bufferedLen() > 0) " and stderr:\n" else "";
 
         switch (term) {
             .exited => |code| if (code != 0) log.warn("zig build-on-save runner exited with code: {d}{s}{s}", .{ code, stderr_msg_prefix, stderr.buffered() }),
@@ -858,7 +861,7 @@ fn terminateChildProcessReportError(
 
     const term = switch (kind) {
         .wait => child_process.wait(io) catch |err| {
-            log.warn("Failed to await {s}: {}", .{ name, err });
+            log.warn("failed to await {s}: {}", .{ name, err });
             return false;
         },
         .kill => blk: {

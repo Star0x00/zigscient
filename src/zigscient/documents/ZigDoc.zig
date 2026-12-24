@@ -6,6 +6,7 @@
 //! `$ls root_id N` comments for documents that are associated with a build.zig.
 
 const std = @import("std");
+const assert = std.safety.assert;
 const builtin = @import("builtin");
 
 const tracy = @import("tracy");
@@ -14,13 +15,14 @@ const extd_zccs = @import("extended-zccs");
 const Asta = @import("../analysis/Asta.zig");
 const BldDoc = @import("BldDoc.zig");
 const DocumentStore = @import("DocumentStore.zig");
+const logkv = @import("../util/logkv.zig");
 const DocumentScope = @import("../analysis/DocumentScope.zig");
 const DiagnosticsCollection = @import("DiagnosticsCollection.zig");
 const offsets = @import("../util/offsets.zig");
 
 const Ast = std.zig.Ast;
 const ZigDoc = @This();
-const log = std.log.scoped(.ls_zdoc);
+const log = std.log.scoped(.ls_zig_doc);
 
 /// Compiler and Compilation declarations
 pub const compiler = @import("compiler");
@@ -50,7 +52,7 @@ pub const UnresolvedBuildFile = struct {
     /// To avoid checking build files multiple times, a bitset stores whether
     /// or not the build file should be skipped because it has previously been
     /// found to be "unassociated" with the zig_doc.
-    has_been_checked: std.DynamicBitSetUnmanaged,
+    has_been_checked: std.bit_set.Dynamic,
 
     fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
         allocator.free(self.potential_build_files);
@@ -111,9 +113,9 @@ pub const ComputedData = struct {
     /// document backs.
     build: ?*BldDoc.Build = null,
     /// Known types of the document's declarations, keyed by their AST node index.
-    type_decls: std.AutoHashMapUnmanaged(Ast.Node.Index, TypeDecl) = .empty,
+    type_decls: std.hash_map.Auto(Ast.Node.Index, TypeDecl) = .empty,
     /// Known air of the document's declarations, keyed by their AST node index.
-    air: std.AutoHashMapUnmanaged(Ast.Node.Index, AirEntry) = .empty,
+    air: std.hash_map.Auto(Ast.Node.Index, AirEntry) = .empty,
 
     /// Returns the cached type only when it was produced by the current
     /// compilation incarnation of `build`. A missing compilation or an entry
@@ -403,21 +405,21 @@ pub fn getDocumentScope(self: *ZigDoc) error{OutOfMemory}!DocumentScope {
 /// Asserts that `getDocumentScope` has been previously called on `zig_doc`.
 pub fn getDocumentScopeCached(self: *ZigDoc) DocumentScope {
     if (builtin.mode == .debug) {
-        std.debug.assert(self.getStatus().has_document_scope);
+        assert(self.getStatus().has_document_scope);
     }
     return self.impl.document_scope;
 }
 
 /// Get the Zir of this (.zig) document. Asserts the document is a .zig file.
 pub fn getZir(self: *ZigDoc) error{OutOfMemory}!std.zig.Zir {
-    std.debug.assert(self.tree.mode == .zig);
+    assert(self.tree.mode == .zig);
     const zir_or_zoir = try self.getZirOrZoir();
     return zir_or_zoir.zig;
 }
 
 /// Get the Zoir of this (.zon) document. Asserts the document is a .zon file.
 pub fn getZoir(self: *ZigDoc) error{OutOfMemory}!std.zig.Zoir {
-    std.debug.assert(self.tree.mode == .zon);
+    assert(self.tree.mode == .zon);
     const zir_or_zoir = try self.getZirOrZoir();
     return zir_or_zoir.zon;
 }
@@ -468,7 +470,7 @@ pub fn getAssociatedBuildFileUri(self: *ZigDoc, document_store: *DocumentStore) 
 /// `DocumentStore.build_files` is guaranteed to contain the Uri.
 /// Uri memory is managed by its build_file.
 fn getAssociatedBuildFileResolution(self: *ZigDoc, document_store: *DocumentStore) error{ Canceled, OutOfMemory }!AssociatedBuildFileResolution {
-    comptime std.debug.assert(std.process.can_spawn);
+    comptime assert(std.process.can_spawn);
 
     // Only client-open (LspSync'd) documents resolve an associated build file.
     // Resolving reaches collectPotentialBuildFiles → getOrLoadBuildFile, which
@@ -490,7 +492,7 @@ fn getAssociatedBuildFileResolution(self: *ZigDoc, document_store: *DocumentStor
                 return .none;
             }
 
-            var has_been_checked: std.DynamicBitSetUnmanaged = try .initEmpty(document_store.allocator, potential_build_files.len);
+            var has_been_checked: std.bit_set.Dynamic = try .initEmpty(document_store.allocator, potential_build_files.len);
             errdefer has_been_checked.deinit(document_store.allocator);
 
             self.impl.associated_build_file = .{ .unresolved = .{
@@ -508,7 +510,7 @@ fn getAssociatedBuildFileResolution(self: *ZigDoc, document_store: *DocumentStor
     // special case when there is only one potential build file
     if (unresolved.potential_build_files.len == 1) {
         const build_file = unresolved.potential_build_files[0];
-        log.debug("Resolved build file of '{s}' as '{s}'", .{ self.uri, build_file.flat_uri });
+        logkv.debug(log, "build_file_resolved", .{ .doc = self.uri, .build_file = build_file.flat_uri });
         unresolved.deinit(document_store.allocator);
         self.impl.associated_build_file = .{ .resolved = build_file };
         return .{ .resolved = build_file };
@@ -533,7 +535,7 @@ fn getAssociatedBuildFileResolution(self: *ZigDoc, document_store: *DocumentStor
             continue;
         }
 
-        log.debug("Resolved build file of '{s}' as '{s}'", .{ self.uri, build_file.flat_uri });
+        logkv.debug(log, "build_file_resolved", .{ .doc = self.uri, .build_file = build_file.flat_uri });
         unresolved.deinit(document_store.allocator);
         self.impl.associated_build_file = .{ .resolved = build_file };
         return .{ .resolved = build_file };
@@ -589,7 +591,7 @@ fn getLazy(
         errdefer comptime unreachable;
 
         const old_has_data = self.impl.status.bitSet(@bitOffsetOf(Status, has_data_field_name), .release);
-        std.debug.assert(old_has_data == 0); // race condition
+        assert(old_has_data == 0); // race condition
 
         // wake up waiters
         self.impl.lazy_condition.broadcast(io);
@@ -798,7 +800,7 @@ pub fn applyContentChanges(
 
     try self.applyPartialChanges(changes, encoding, &idx_lo, &idx_hi);
 
-    std.debug.assert(self.ast.bytes.items[self.ast.bytes.items.len - 1] == 0);
+    assert(self.ast.bytes.items[self.ast.bytes.items.len - 1] == 0);
 
     if (self.ast.bytes.items.len > std.zig.max_src_size) {
         log.err("change document '{s}' failed: text size ({d}) is above maximum length ({d})", .{
@@ -865,8 +867,8 @@ fn scanAndApplyRootIdComment(
         const src_i = zig_doc.tree.tokens.items(.start)[tok_i];
         const source = zig_doc.tree.source;
         if (src_i + 20 > source.len) return .done;
-        _ = std.mem.indexOf(u8, source[0 .. src_i + 20], "//") orelse return .done;
-        const lsm_i = std.mem.indexOf(u8, source[0 .. src_i + 20], "$ls") orelse return .done;
+        _ = std.mem.find(u8, source[0 .. src_i + 20], "//") orelse return .done;
+        const lsm_i = std.mem.find(u8, source[0 .. src_i + 20], "$ls") orelse return .done;
         var tokenizer: std.zig.Tokenizer = .{ .buffer = source, .index = lsm_i + 3 };
         var tok = tokenizer.next();
         if (tok.tag != .identifier and !std.mem.eql(u8, "root_id", source[tok.loc.start..tok.loc.end])) return .done;
@@ -891,8 +893,7 @@ fn scanAndApplyRootIdComment(
 fn sendRootIdNotification(ds: *DocumentStore, config: *BldDoc.Configuration, zig_doc_uri: Uri) void {
     if (!(config.roots.index < config.roots.map.count())) return;
     const compile_step = config.roots.map.values()[config.roots.index];
-    const message = std.fmt.allocPrint(
-        ds.allocator,
+    const message = ds.allocator.print(
         "Using CompileStep \"{s}\" (`roots_index {}`) to resolve module imports for documents with build file {s}.",
         .{
             compile_step.name,
@@ -902,13 +903,9 @@ fn sendRootIdNotification(ds: *DocumentStore, config: *BldDoc.Configuration, zig
     ) catch return;
     defer ds.allocator.free(message);
 
-    ds.sendMessageToClient(
-        ds.transport.?,
-        lsp.TypedJsonRPCNotification(lsp.types.window.ShowMessageParams){
-            .method = "window/showMessage",
-            .params = lsp.types.window.ShowMessageParams{ .type = .Info, .message = message },
-        },
-    ) catch {};
+    // The pre-formatted message goes in as an argument, not the fmt string:
+    // compile-step names may contain `%`.
+    ds.showMessageToClient(.Info, "{s}", .{message});
 }
 
 fn setExtra(wip: *const std.zig.ErrorBundle, index: usize, extra: anytype) void {

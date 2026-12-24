@@ -1,6 +1,7 @@
 //! LSP entry point and implementation for [`textDocument/completion`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_completion)
 
 const std = @import("std");
+const assert = std.safety.assert;
 const Ast = std.zig.Ast;
 const log = std.log.scoped(.ls_completions);
 
@@ -87,7 +88,7 @@ fn typeToCompletion(builder: *Builder, ty: Asta.Type) Asta.Error!void {
             builder.completions.appendAssumeCapacity(.{
                 .label = "len",
                 .detail = if (info.elem_count) |count|
-                    try std.fmt.allocPrint(builder.arena, "usize = {}", .{count})
+                    try builder.arena.print("usize = {}", .{count})
                 else
                     "usize",
                 .kind = .Field,
@@ -98,7 +99,7 @@ fn typeToCompletion(builder: *Builder, ty: Asta.Type) Asta.Error!void {
             try builder.completions.ensureUnusedCapacity(builder.arena, elem_ty_slice.len);
             for (elem_ty_slice, 0..) |elem_ty, i| {
                 builder.completions.appendAssumeCapacity(.{
-                    .label = try std.fmt.allocPrint(builder.arena, "@\"{}\"", .{i}),
+                    .label = try builder.arena.print("@\"{}\"", .{i}),
                     .kind = .Field,
                     .detail = try elem_ty.stringifyTypeVal(builder.asta, .{ .truncate_container_decls = false }),
                 });
@@ -287,7 +288,7 @@ fn declToCompletion(builder: *Builder, decl_handle: Asta.DeclWithHandle) Asta.Er
                 .label = name,
                 .kind = .Constant,
                 .documentation = documentation,
-                .detail = try std.fmt.allocPrint(builder.arena, "error.{s}", .{name}),
+                .detail = try builder.arena.print("error.{s}", .{name}),
             });
         },
     }
@@ -299,7 +300,7 @@ fn functionTypeCompletion(
     parent_container_ty: ?Asta.Type,
     func_ty: Asta.Type,
 ) error{OutOfMemory}!?types.completion.Item {
-    std.debug.assert(func_ty.isFunc());
+    assert(func_ty.isFunc());
 
     const info = func_ty.data.function;
 
@@ -316,7 +317,7 @@ fn functionTypeCompletion(
     const new_text = switch (new_text_format) {
         .only_name => func_name,
         .snippet => snippet: {
-            std.debug.assert(builder.use_snippets);
+            assert(builder.use_snippets);
 
             if (settings.enable_argument_placeholders) {
                 break :snippet try builder.asta.stringifyFunction(.{
@@ -336,9 +337,9 @@ fn functionTypeCompletion(
             }
 
             if (info.parameters.len -| @intFromBool(has_self_param) == 0) {
-                break :snippet try std.fmt.allocPrint(builder.arena, "{f}()", .{Asta.fmtEscapedSnippet(func_name)});
+                break :snippet try builder.arena.print("{f}()", .{Asta.fmtEscapedSnippet(func_name)});
             } else {
-                break :snippet try std.fmt.allocPrint(builder.arena, "{f}(${{1:}})", .{Asta.fmtEscapedSnippet(func_name)});
+                break :snippet try builder.arena.print("{f}(${{1:}})", .{Asta.fmtEscapedSnippet(func_name)});
             }
         },
     };
@@ -409,7 +410,7 @@ fn functionTypeCompletion(
 }
 
 fn labelDeclToCompletion(builder: *Builder, decl_handle: Asta.DeclWithHandle) error{OutOfMemory}!void {
-    std.debug.assert(decl_handle.decl == .label);
+    assert(decl_handle.decl == .label);
 
     try builder.completions.append(builder.arena, .{
         .label = decl_handle.handle.tree.tokenSlice(decl_handle.nameToken()),
@@ -433,7 +434,7 @@ fn populateSnippedCompletions(builder: *Builder, kind: enum { generic, top_level
     try builder.completions.ensureUnusedCapacity(builder.arena, items.len + std.zig.Token.keywords.keys().len + std.zig.primitives.names.keys().len);
 
     for (items) |item| {
-        std.debug.assert(builder.use_snippets);
+        assert(builder.use_snippets);
         builder.completions.appendAssumeCapacity(.{
             .label = item.label,
             .kind = .Snippet,
@@ -463,10 +464,10 @@ fn populateSnippedCompletions(builder: *Builder, kind: enum { generic, top_level
 }
 
 fn createTextEdit(builder: *Builder, edit: types.completion.Item.InsertReplaceEdit) types.completion.Item.TextEdit {
-    std.debug.assert(edit.insert.start.line == edit.insert.end.line); // text edit range must be a single line
-    std.debug.assert(edit.replace.start.line == edit.replace.end.line); // text edit range must be a single line
-    std.debug.assert(offsets.orderPosition(edit.insert.start, edit.replace.start) == .eq); // insert and replace text edits must start at the same position
-    std.debug.assert(edit.insert.end.character <= edit.replace.end.character); // insert text edit must be a prefix of the replace text edit
+    assert(edit.insert.start.line == edit.insert.end.line); // text edit range must be a single line
+    assert(edit.replace.start.line == edit.replace.end.line); // text edit range must be a single line
+    assert(offsets.orderPosition(edit.insert.start, edit.replace.start) == .eq); // insert and replace text edits must start at the same position
+    assert(edit.insert.end.character <= edit.replace.end.character); // insert text edit must be a prefix of the replace text edit
     if (builder.ctx.client_capabilities.supports_completion_insert_replace_support) {
         return .{ .insert_replace_edit = edit };
     } else {
@@ -488,7 +489,7 @@ fn prepareCompletionLoc(tree: *const Ast, source_index: usize) offsets.Loc {
         .identifier, .builtin => |tag| {
             if (tag == .builtin and tree.tokenStart(token) == source_index) return fallback_loc;
             const token_loc = offsets.tokenToLoc(tree, token);
-            std.debug.assert(token_loc.start <= source_index and source_index <= token_loc.end);
+            assert(token_loc.start <= source_index and source_index <= token_loc.end);
             return offsets.identifierIndexToLoc(tree.source, token_loc.start, if (tag == .builtin) .name else .full);
         },
         else => |token_tag| {
@@ -567,10 +568,10 @@ fn completeBuiltin(builder: *Builder) error{OutOfMemory}!void {
         const new_text = switch (new_text_format) {
             .only_name => name,
             .snippet => snippet: {
-                std.debug.assert(builder.use_snippets);
+                assert(builder.use_snippets);
                 // The generated snippet is not being escaped here because we can
                 // assume that the builtin name has no characters that need to be escaped.
-                if (builtin.parameters.len == 0) break :snippet try std.fmt.allocPrint(builder.arena, "{s}()", .{name});
+                if (builtin.parameters.len == 0) break :snippet try builder.arena.print("{s}()", .{name});
                 if (use_placeholders) {
                     var snippet: std.ArrayList(u8) = .empty;
                     try snippet.print(builder.arena, "{s}(", .{name});
@@ -581,7 +582,7 @@ fn completeBuiltin(builder: *Builder) error{OutOfMemory}!void {
                     try snippet.append(builder.arena, ')');
                     break :snippet snippet.items;
                 }
-                break :snippet try std.fmt.allocPrint(builder.arena, "{s}(${{1:}})", .{name});
+                break :snippet try builder.arena.print("{s}(${{1:}})", .{name});
             },
         };
         const insert_text_format: types.InsertTextFormat = switch (new_text_format) {
@@ -999,7 +1000,7 @@ fn completeFileSystemStringLiteral(builder: *Builder, pos_context: Asta.Position
             const label = try builder.arena.dupe(u8, entry.name);
             const insert_text = if (entry.kind == .directory)
                 if (next_separator_index == null)
-                    try std.fmt.allocPrint(builder.arena, "{s}/", .{entry.name})
+                    try builder.arena.print("{s}/", .{entry.name})
                 else
                     label
             else
@@ -1025,7 +1026,7 @@ pub fn completionAtIndex(
     source_index: usize,
 ) Asta.Error!?types.completion.List {
     const arena = ctx.arena;
-    std.debug.assert(source_index <= handle.tree.source.len);
+    assert(source_index <= handle.tree.source.len);
 
     var builder: Builder = .{
         .ctx = ctx,
@@ -1088,7 +1089,7 @@ pub fn completionAtIndex(
 
         if (item.sortText == null) {
             const score = itemSortScore(item.*);
-            item.sortText = try std.fmt.allocPrint(arena, "{s}_{s}", .{ score, item.label });
+            item.sortText = try arena.print("{s}_{s}", .{ score, item.label });
         }
     }
 
@@ -1163,7 +1164,7 @@ fn globalSetCompletions(builder: *Builder, kind: enum { error_set, enum_set }) A
                 gop.key_ptr.* = .{
                     .label = name,
                     .detail = switch (kind) {
-                        .error_set => try std.fmt.allocPrint(builder.arena, "error.{f}", .{std.zig.fmtId(name)}),
+                        .error_set => try builder.arena.print("error.{f}", .{std.zig.fmtId(name)}),
                         .enum_set => null,
                     },
                     .kind = switch (kind) {
@@ -1603,13 +1604,13 @@ fn collectContainerFields(
 
                         if (!builder.use_snippets) {
                             break :insert_text .{
-                                try std.fmt.allocPrint(builder.arena, "{{ .{s} = ", .{name}),
+                                try builder.arena.print("{{ .{s} = ", .{name}),
                                 .PlainText,
                             };
                         }
 
                         break :insert_text .{
-                            try std.fmt.allocPrint(builder.arena, "{{ .{f} = $1 \\}}$0", .{Asta.fmtEscapedSnippet(name)}),
+                            try builder.arena.print("{{ .{f} = $1 \\}}$0", .{Asta.fmtEscapedSnippet(name)}),
                             .Snippet,
                         };
                     }
@@ -1629,7 +1630,7 @@ fn collectContainerFields(
                         break :insert_text .{ name, .PlainText };
 
                     break :insert_text .{
-                        try std.fmt.allocPrint(builder.arena, "{f} = ", .{Asta.fmtEscapedSnippet(name)}),
+                        try builder.arena.print("{f} = ", .{Asta.fmtEscapedSnippet(name)}),
                         .Snippet,
                     };
                 };
@@ -1638,9 +1639,9 @@ fn collectContainerFields(
                     if (try ty.stringifyTypeOf(builder.asta, .{ .truncate_container_decls = false })) |type_str| {
                         if (field.ast.value_expr.unwrap()) |value_expr| {
                             const value_str = offsets.nodeToSlice(tree, value_expr);
-                            break :detail try std.fmt.allocPrint(builder.arena, "{s} = {s}", .{ type_str, value_str });
+                            break :detail try builder.arena.print("{s} = {s}", .{ type_str, value_str });
                         } else {
-                            break :detail try std.fmt.allocPrint(builder.arena, "{s}", .{type_str});
+                            break :detail try builder.arena.print("{s}", .{type_str});
                         }
                     }
                     if (Asta.getContainerFieldSignature(tree, field)) |signature| {
@@ -1785,7 +1786,7 @@ fn collectErrorSetTypeFields(
 
     for (0..key.error_set_type.names.len) |name_idx| {
         const err_name = ip.string_pool.stringToSliceUnsafe(key.error_set_type.names.at(@intCast(name_idx), ip));
-        const label = try std.fmt.allocPrint(builder.arena, "{s}{s}", .{ if (kw_error_present) "" else "error.", err_name });
+        const label = try builder.arena.print("{s}{s}", .{ if (kw_error_present) "" else "error.", err_name });
         const source_index = builder.source_index;
         const handle = builder.orig_handle;
         const tree = handle.tree;
@@ -1800,7 +1801,7 @@ fn collectErrorSetTypeFields(
             .label = label,
             .kind = .EnumMember,
             .textEdit = createTextEdit(builder, .{ .newText = label, .insert = insert_range, .replace = replace_range }),
-            .sortText = try std.fmt.allocPrint(builder.arena, "R_{s}", .{err_name}),
+            .sortText = try builder.arena.print("R_{s}", .{err_name}),
         });
     }
 }

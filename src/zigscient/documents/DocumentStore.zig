@@ -1,13 +1,15 @@
 //! A thread-safe container for all document related state like zig source files including `build.zig`.
 
 const std = @import("std");
+const assert = std.safety.assert;
 const builtin = @import("builtin");
 const ls_kit = @import("ls-kit");
 const URI = @import("../util/uri.zig");
 const request_ids = @import("../util/request_ids.zig");
 const offsets = @import("../util/offsets.zig");
+const logkv = @import("../util/logkv.zig");
 const hooks_mod = @import("../hooks.zig");
-const log = std.log.scoped(.ls_store);
+const log = std.log.scoped(.ls_doc_store);
 const lsp = @import("lsp");
 const Ast = std.zig.Ast;
 const extd_zccs = @import("extended-zccs");
@@ -17,15 +19,10 @@ const tracy = @import("tracy");
 const DocumentScope = @import("../analysis/DocumentScope.zig");
 const DiagnosticsCollection = @import("DiagnosticsCollection.zig");
 const WorkspaceStore = @import("../server/WorkspaceStore.zig");
+const Progress = @import("../server/Progress.zig");
+const ClientChannel = @import("../server/ClientChannel.zig");
 pub const Handle = @import("ZigDoc.zig");
 pub const BldDoc = @import("BldDoc.zig");
-/// window/workDoneProgress Notification Data
-const ProgressNotification = struct {
-    /// Prefix with "s2c-wdp-" (see Server.handleResponse). A suffix of "-{count}" will be added to it
-    id: []const u8,
-    title: []const u8,
-};
-
 const DocumentStore = @This();
 
 io: std.Io,
@@ -51,47 +48,35 @@ retired_handles: std.ArrayList(*Handle) = .empty,
 /// In-flight lazy loads, keyed by uri. `getOrLoadHandle` claims a load or joins
 /// an existing one; the loader publishes the handle and removes this entry
 /// under the store mutex. Keys and cells are owned by the store.
-loads: std.StringHashMapUnmanaged(*InFlightLoad) = .empty,
+loads: std.hash_map.String(*InFlightLoad) = .empty,
 /// Test-only observation hooks; call sites check `hooks_mod.enabled`
 /// before reading any of these.
 test_hooks: TestHooks = .{},
 build_files: if (supports_build_system) std.array_hash_map.String(*BldDoc) else void = if (supports_build_system) .empty else {},
 diagnostics_collection: *DiagnosticsCollection,
-transport: ?*lsp.Transport = null,
-/// Non-null when the store belongs to a server: the server sets the pointee once
-/// it has handled `shutdown`, after which nothing may be announced to the client
-/// any more (see `Server.clientWritesClosed`). Null in standalone uses (tests),
-/// which never close their writes.
-write_gate: ?*const std.atomic.Value(bool) = null,
+/// Work-done progress surface, owned by the server. Progress is
+/// client-protocol surface, not document state; the store's config worker
+/// and the BldDoc maker path reach it through the store.
+progress: *Progress,
+/// Gated client-write chokepoint, owned by the server: every piece of
+/// client-bound traffic the store originates goes through it, and its
+/// per-call gate check is the only shutdown policy safe from worker lanes.
+channel: *ClientChannel,
 lsp_capabilities: struct {
-    supports_work_done_progress: bool = false,
     supports_semantic_tokens_refresh: bool = false,
     supports_inlay_hints_refresh: bool = false,
 } = .{},
-progress_notifications: [@typeInfo(ProgressNotificationIndex).@"enum".field_names.len]ProgressNotification = .{
-    .{
-        .id = request_ids.progress_prefix ++ "config",
-        .title = "Retrieving Configuration",
-    },
-    .{
-        .id = request_ids.progress_prefix ++ "maker",
-        .title = "Preparing Build",
-    },
-    .{
-        .id = request_ids.progress_prefix ++ "compilations",
-        .title = "Updating Compilation",
-    },
-},
-// Keep in sync with the `progress_notifications` field
-const ProgressNotificationIndex = enum {
-    config_progress,
-    maker_progress,
-    compilation_progress,
-};
 
 pub const Uri = []const u8;
 
 pub const supports_build_system = std.process.can_spawn;
+
+/// Why a build file's configuration reload was requested. A config-load
+/// failure pops a window for every trigger except `.did_save`: on a save the
+/// user is actively looking at the file and the published diagnostics are the
+/// right channel, while an ambient trigger (first load, settings change) has
+/// no such guarantee and must surface the failure directly.
+pub const ConfigReloadTrigger = enum { did_save, other };
 
 /// A lazy load that one thread owns and other callers may wait on.
 const InFlightLoad = struct {
@@ -428,7 +413,7 @@ fn loadOwned(self: *DocumentStore, uri: Uri, load: *InFlightLoad) error{ Cancele
         // published handle or retry.
         self.mutex.lockUncancelable(self.io);
         const removed = self.loads.fetchRemove(uri);
-        std.debug.assert(removed != null and removed.?.value == load);
+        assert(removed != null and removed.?.value == load);
         if (removed) |kv| self.allocator.free(kv.key);
         load.done = true;
         load.event.set(self.io);
@@ -453,7 +438,7 @@ fn loadOwned(self: *DocumentStore, uri: Uri, load: *InFlightLoad) error{ Cancele
 /// **Thread safe** takes a shared lock
 /// This function does not protect against data races from modifying the BldDoc
 pub fn getBuildFile(self: *DocumentStore, uri: Uri) ?*BldDoc {
-    comptime std.debug.assert(supports_build_system);
+    comptime assert(supports_build_system);
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     return self.build_files.get(uri);
@@ -466,7 +451,7 @@ pub fn getBuildFile(self: *DocumentStore, uri: Uri) ?*BldDoc {
 /// slices remain valid. Caller frees the result. Single caller outside this
 /// file: `settings/manager.zig`.
 pub fn snapshotBuildFileUris(self: *DocumentStore, allocator: std.mem.Allocator) error{OutOfMemory}!std.ArrayList(Uri) {
-    comptime std.debug.assert(supports_build_system);
+    comptime assert(supports_build_system);
 
     var result: std.ArrayList(Uri) = .empty;
     errdefer result.deinit(allocator);
@@ -490,7 +475,7 @@ pub fn snapshotBuildFileUris(self: *DocumentStore, allocator: std.mem.Allocator)
 /// **Thread safe** takes an exclusive lock
 /// This function does not protect against data races from modifying the BldDoc
 pub fn getOrLoadBuildFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory }!*BldDoc {
-    comptime std.debug.assert(supports_build_system);
+    comptime assert(supports_build_system);
 
     if (self.getBuildFile(uri)) |build_file| return build_file;
 
@@ -530,7 +515,7 @@ pub fn getOrLoadBuildFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOf
 
     // this code path is only reached when the build file is new
 
-    self.invalidateBuildFile(new_build_file.flat_uri);
+    self.invalidateBuildFile(new_build_file.flat_uri, .other);
 
     return new_build_file;
 }
@@ -687,8 +672,8 @@ pub fn refreshDocumentFromFileSystem(self: *DocumentStore, uri: Uri, should_dele
 /// loaded.
 /// **Thread safe** the only store map touched is `build_files`, read under a
 /// shared lock via `getBuildFile`.
-pub fn invalidateBuildFile(self: *DocumentStore, build_file_uri: Uri) void {
-    comptime std.debug.assert(supports_build_system);
+pub fn invalidateBuildFile(self: *DocumentStore, build_file_uri: Uri, trigger: ConfigReloadTrigger) void {
+    comptime assert(supports_build_system);
 
     if (self.settings.bss_check != .success) return;
     if (self.settings.zig_exe_path == null) return;
@@ -697,139 +682,62 @@ pub fn invalidateBuildFile(self: *DocumentStore, build_file_uri: Uri) void {
 
     const build_file = self.getBuildFile(build_file_uri) orelse return;
 
-    self.wait_group.async(self.io, invalidateBuildFileWorker, .{ self, build_file });
+    self.wait_group.async(self.io, invalidateBuildFileWorker, .{ self, build_file, trigger });
 }
 
-/// Sends a notification or server→client request to the client, unless the
-/// owning server has already handled `shutdown` (`write_gate`).
-///
-/// All store-originated client traffic goes through here, which is what keeps the
-/// gate in one place: progress notifications, refresh requests, and the messages
-/// tasks emit while the server is tearing down.
-pub fn sendMessageToClient(self: *DocumentStore, transport: *lsp.Transport, message: anytype) !void {
-    if (self.clientWritesClosed()) return;
+/// Notes that a build input — `build.zig` or its `build.zig.zon` — changed on
+/// disk without this server being the writer. The session keeps using the
+/// loaded configuration; the client is told once per staleness episode via the
+/// `BldDoc` latch, which `invalidateBuildFileWorker` clears when a reload
+/// succeeds. No-op when no build file is loaded for the path, when the changed
+/// file is open and LSP-synced (the client's own save already drives the
+/// reload), or when the episode was already announced.
+/// **Thread safe** `getBuildFile`/`getHandle` take the store mutex shared;
+/// the latch is atomic and takes no lock.
+pub fn noteExternalBuildFileChange(self: *DocumentStore, uri: Uri) void {
+    comptime assert(supports_build_system);
+    if (!isBuildFile(uri) and !isBuildZonFile(uri)) return;
 
-    const json_message = try std.json.Stringify.valueAlloc(
-        self.allocator,
-        message,
-        .{ .emit_null_optional_fields = false },
+    // A `build.zig.zon` change feeds the configuration of the `build.zig`
+    // beside it (the mapping `saveDocumentHandler` uses for saves).
+    const build_zig_uri = if (isBuildZonFile(uri)) uri[0 .. uri.len - 4] else uri;
+    const build_file = self.getBuildFile(build_zig_uri) orelse return;
+
+    // A watch event for a file the client has open and synced is the echo of
+    // the client's own save; checking sync here (rather than correlating
+    // events with saves) is order-independent.
+    if (self.getHandle(uri)) |handle| {
+        if (handle.isLspSynced()) return;
+    }
+
+    if (build_file.external_change_notified.load(.acquire)) return;
+
+    self.showMessageToClient(
+        .Info,
+        "Zigscient: {s} changed on disk. This session is unaffected — it keeps using the loaded configuration until it's reloaded (e.g. on save or reopen).",
+        .{uri},
     );
-    defer self.allocator.free(json_message);
-
-    try transport.writeJsonMessageUncancelable(self.io, json_message);
+    build_file.external_change_notified.store(true, .release);
 }
 
-/// True when the owning server has handled `shutdown` and nothing more may be
-/// announced to the client (see `write_gate`). Always false in standalone uses
-/// (tests), which have no gate.
-fn clientWritesClosed(self: *const DocumentStore) bool {
-    const gate = self.write_gate orelse return false;
-    return gate.load(.acquire);
-}
-
-/// Announces the start of a work-done progress notification: sends
-/// `window/workDoneProgress/create` and a `$/progress` begin for the entry in
-/// `progress_notifications`. Returns a token that **must** be passed to
-/// `notifyProgressEnd`, which frees the token string; returns `null` when
-/// progress is unsupported or disabled, no transport is set, the token string
-/// cannot be allocated, or either send fails — no token means nothing to end.
-/// Token ids come from a global atomic counter, so starts from multiple lanes
-/// do not collide; sends go through `sendMessageToClient` and are gated on
-/// client writes being open.
-pub fn notifyProgressStart(
-    self: *DocumentStore,
-    progress_notification_id: ProgressNotificationIndex,
-    message: []const u8,
-) ?lsp.types.ProgressToken {
-    if (!self.lsp_capabilities.supports_work_done_progress) return null;
-    if (self.settings.disable_notifications) return null;
-
-    const transport = self.transport orelse return null;
-    const pn = self.progress_notifications[@backingInt(progress_notification_id)];
-
-    const global = struct {
-        var work_done_progress_token_count: std.atomic.Value(i32) = .init(0);
-    };
-    const token_id = global.work_done_progress_token_count.fetchAdd(1, .acq_rel);
-
-    // freed in notifyProgressEnd
-    const token_string = std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ pn.id, token_id }) catch return null;
-    const token: lsp.types.ProgressToken = .{ .string = token_string };
-
-    self.sendMessageToClient(transport, .{
-        .jsonrpc = "2.0",
-        .id = token_string,
-        .method = "window/workDoneProgress/create",
-        .params = lsp.types.window.work_done_progress.CreateParams{
-            .token = token,
-        },
-    }) catch |err| switch (err) {
-        error.Canceled => comptime unreachable,
-        else => |e| {
-            log.err("WorkDoneProgress: Failed to send a CreateParams message: {}", .{e});
-            return null;
-        },
-    };
-
-    self.sendMessageToClient(transport, .{
-        .jsonrpc = "2.0",
-        .method = "$/progress",
-        .params = .{
-            .token = token,
-            .value = lsp.types.window.work_done_progress.Begin{
-                .title = pn.title,
-                .message = message,
-            },
-        },
-    }) catch |err| switch (err) {
-        error.Canceled => comptime unreachable,
-        else => |e| {
-            log.err("WorkDoneProgress: Failed to send a Begin message: {}", .{e});
-            return null;
-        },
-    };
-    return token;
-}
-
-pub const EndStatus = enum { success, failure };
-
-/// Announces the end of a work-done progress notification and takes ownership
-/// of the token, freeing its string on every path past the early returns. The
-/// early returns (unsupported, disabled, no transport) can only be reached
-/// when `notifyProgressStart` would have returned `null`, so no token string
-/// leaks through them.
-pub fn notifyProgressEnd(
-    self: *DocumentStore,
-    token: lsp.types.ProgressToken,
-    status: EndStatus,
-) void {
-    if (!self.lsp_capabilities.supports_work_done_progress) return;
-    if (self.settings.disable_notifications) return;
-
-    const transport = self.transport orelse return;
-
-    const message = switch (status) {
-        .failure => "Failure",
-        .success => "Success",
-    };
-
-    defer self.allocator.free(token.string);
-    self.sendMessageToClient(transport, .{
-        .jsonrpc = "2.0",
-        .method = "$/progress",
-        .params = .{
-            .token = token,
-            .value = lsp.types.window.work_done_progress.End{
-                .message = message,
-            },
-        },
-    }) catch |err| switch (err) {
-        error.Canceled => comptime unreachable,
-        else => |e| {
-            log.err("WorkDoneProgress: Failed to send an End message: {}", .{e});
-            return;
-        },
-    };
+/// Best-effort `window/showMessage` for state no other channel surfaces: when
+/// the diagnostics bundle carries nothing, or the client simply needs to know
+/// (a failure that only reaches the log, an external change the session keeps
+/// working around), the editor would otherwise show nothing. Silently does
+/// nothing without a transport (standalone uses, tests) or once the client is
+/// tearing down — the channel no-ops and drops, respectively.
+///
+/// Worker-lane front-end: no log mirroring or queueing — that policy belongs
+/// to the loop-thread `transport.zig showMessage`, whose state it cannot
+/// reach. Failures log at debug so they stay diagnosable without tripping
+/// the test runner's err-level failure contract.
+pub fn showMessageToClient(self: *DocumentStore, message_type: lsp.types.window.MessageType, comptime fmt: []const u8, args: anytype) void {
+    const message = self.allocator.print(fmt, args) catch return;
+    defer self.allocator.free(message);
+    self.channel.notify("window/showMessage", lsp.types.window.ShowMessageParams{
+        .type = message_type,
+        .message = message,
+    }) catch |err| log.debug("failed to show message: {}", .{err});
 }
 
 /// `wait_group` task: reloads a build file's configuration. First claims the
@@ -842,7 +750,7 @@ pub fn notifyProgressEnd(
 /// goes back to `.ready`, and the loop ends. Finally, with cancellation
 /// blocked, re-runs the build file's root-comment handle and asks the client
 /// to refresh semantic tokens and inlay hints.
-fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.Cancelable!void {
+fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc, trigger: ConfigReloadTrigger) std.Io.Cancelable!void {
     if (hooks_mod.enabled) {
         _ = self.test_hooks.config_worker_starts.fetchAdd(1, .monotonic);
         if (self.test_hooks.config_worker_stop) return;
@@ -861,28 +769,32 @@ fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.C
         }
     }
 
-    var token = self.notifyProgressStart(.config_progress, build_file.flat_uri);
-    errdefer if (token) |t| self.notifyProgressEnd(t, .failure);
+    var guard = self.progress.start(.config_progress, build_file.flat_uri);
+    // The token ends exactly once: explicitly at each terminal point below —
+    // their wire order is load-bearing — and `defer guard.end()` backstops
+    // every other exit, including cancellation. Status defaults to failure;
+    // the success points mark it before ending.
+    defer guard.end();
 
     while (true) {
         build_file.configuration.version += 1;
         const new_version = build_file.configuration.version;
 
-        const roots = loadBuildConfiguration(self, build_file, new_version) catch |err| switch (err) {
+        const roots = loadBuildConfiguration(self, build_file, new_version, trigger) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.NewConfigurationSameAsOldConfiguration => {
                 build_file.configuration.mutex.lockUncancelable(self.io);
                 defer build_file.configuration.mutex.unlock(self.io);
                 build_file.configuration.loader_state = .ready;
-                if (token) |t| self.notifyProgressEnd(t, .success);
-                token = null;
+                // The cache matches disk again: the staleness episode is over.
+                build_file.external_change_notified.store(false, .release);
+                guard.status = .success;
                 return;
             },
             else => |e| {
                 if (e != error.RunFailed) { // already logged
-                    log.err("Failed to load build configuration for {q} : {t}", .{ build_file.flat_uri, e });
+                    log.err("failed to load build configuration for {q} : {t}", .{ build_file.flat_uri, e });
                 }
-                if (token) |t| self.notifyProgressEnd(t, .failure);
                 build_file.configuration.mutex.lockUncancelable(self.io);
                 defer build_file.configuration.mutex.unlock(self.io);
                 build_file.configuration.loader_state = .ready;
@@ -900,8 +812,11 @@ fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.C
                 build_file.configuration.mutex.unlock(self.io);
 
                 old_roots.deinit(self.allocator);
-                if (token) |t| self.notifyProgressEnd(t, .success);
-                token = null;
+                // End explicitly here: the wire order closes the progress
+                // token before the post-loop refresh traffic, and a defer-only
+                // end would reorder them.
+                guard.status = .success;
+                guard.end();
                 break;
             },
             .running_but_result_already_outdated => {
@@ -915,6 +830,11 @@ fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.C
             },
         }
     }
+
+    // Only the success path reaches here (errors and coalescing return from
+    // inside the loop): the published roots come from the current disk state,
+    // so the staleness episode is over.
+    build_file.external_change_notified.store(false, .release);
 
     const old_cancel_protect = self.io.swapCancelProtection(.blocked);
     defer _ = self.io.swapCancelProtection(old_cancel_protect);
@@ -930,33 +850,19 @@ fn invalidateBuildFileWorker(self: *DocumentStore, build_file: *BldDoc) std.Io.C
         };
     }
 
-    if (self.transport) |transport| {
-        if (self.lsp_capabilities.supports_semantic_tokens_refresh) {
-            self.sendMessageToClient(
-                transport,
-                lsp.TypedJsonRPCRequest(?void){
-                    .id = .{ .string = request_ids.semantic_tokens_refresh },
-                    .method = "workspace/semanticTokens/refresh",
-                    .params = @as(?void, null),
-                },
-            ) catch |err| switch (err) {
-                error.Canceled => comptime unreachable,
-                else => {},
-            };
-        }
-        if (self.lsp_capabilities.supports_inlay_hints_refresh) {
-            self.sendMessageToClient(
-                transport,
-                lsp.TypedJsonRPCRequest(?void){
-                    .id = .{ .string = request_ids.inlay_hints_refresh },
-                    .method = "workspace/inlayHint/refresh",
-                    .params = @as(?void, null),
-                },
-            ) catch |err| switch (err) {
-                error.Canceled => comptime unreachable,
-                else => {},
-            };
-        }
+    if (self.lsp_capabilities.supports_semantic_tokens_refresh) {
+        self.channel.request(
+            .{ .string = request_ids.semantic_tokens_refresh },
+            "workspace/semanticTokens/refresh",
+            @as(?void, null),
+        ) catch |err| log.debug("failed to send semanticTokens/refresh: {}", .{err});
+    }
+    if (self.lsp_capabilities.supports_inlay_hints_refresh) {
+        self.channel.request(
+            .{ .string = request_ids.inlay_hints_refresh },
+            "workspace/inlayHint/refresh",
+            @as(?void, null),
+        ) catch |err| log.debug("failed to send inlayHint/refresh: {}", .{err});
     }
 }
 
@@ -980,7 +886,7 @@ pub fn isBuiltinFile(uri: Uri) bool {
 /// see the TODO below.
 pub fn isInStd(uri: Uri) bool {
     // TODO: Better logic for detecting std or subdirectories?
-    return std.mem.indexOf(u8, uri, "/std/") != null;
+    return std.mem.find(u8, uri, "/std/") != null;
 }
 
 /// looks for a `zls.build.json` file in the build file directory
@@ -991,7 +897,7 @@ fn loadBuildAssociatedConfiguration(io: std.Io, allocator: std.mem.Allocator, bu
 
     const build_file_path = try URI.toFsPath(allocator, build_file.flat_uri);
     defer allocator.free(build_file_path);
-    const config_file_path = try std.fs.path.resolve(allocator, &.{ build_file_path, "..", "zls.build.json" });
+    const config_file_path = try std.fs.path.resolveAlloc(allocator, &.{ build_file_path, "..", "zls.build.json" });
     defer allocator.free(config_file_path);
 
     const file_buf = try std.Io.Dir.cwd().readFileAlloc(
@@ -1049,14 +955,15 @@ fn loadBuildConfiguration(
     self: *DocumentStore,
     build_file: *BldDoc,
     build_file_version: u32,
+    trigger: ConfigReloadTrigger,
 ) !BldDoc.Roots {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    std.debug.assert(self.settings.bss_check == .success);
-    std.debug.assert(self.settings.zig_exe_path != null);
-    std.debug.assert(self.settings.global_cache_dir != null and self.settings.global_cache_dir.?.path != null);
-    std.debug.assert(self.settings.zig_lib_dir != null and self.settings.zig_lib_dir.?.path != null);
+    assert(self.settings.bss_check == .success);
+    assert(self.settings.zig_exe_path != null);
+    assert(self.settings.global_cache_dir != null and self.settings.global_cache_dir.?.path != null);
+    assert(self.settings.zig_lib_dir != null and self.settings.zig_lib_dir.?.path != null);
 
     const io = self.io;
 
@@ -1094,7 +1001,14 @@ fn loadBuildConfiguration(
             },
         ) catch |err| {
             const jargs = try std.mem.join(arena, " ", args.items);
-            log.err("Failed to run the integrated Maker: {t}\nCMD: {s}", .{ err, jargs });
+            log.err("failed to run the integrated Maker: {t}, cmd: {s}", .{ err, jargs });
+            // Nothing else will surface this: no diagnostics are pushed on a
+            // spawn failure, and the log alone is easy to miss.
+            self.showMessageToClient(
+                .Warning,
+                "Zigscient: build system: could not run the build configuration process for {s} ({t}). See the log for details.",
+                .{ build_file.flat_uri, err },
+            );
             return error.RunFailed;
         };
     };
@@ -1114,7 +1028,7 @@ fn loadBuildConfiguration(
         const joined = try std.mem.join(arena, " ", args.items);
 
         log.err(
-            "Failed to get configuration path for {q}\nDIR: {s}\nCMD: {s}\nERR:\n{s}",
+            "failed to get configuration path for {q}\nDIR: {s}\nCMD: {s}\nERR:\n{s}",
             .{ build_file.flat_uri, cwd, joined, get_cfg_path_run_result.stderr },
         );
 
@@ -1127,13 +1041,34 @@ fn loadBuildConfiguration(
 
         try self.diagnostics_collection.pushErrorBundle(diagnostic_tag, build_file_version, cwd, error_bundle);
         try self.diagnostics_collection.publishDiagnostics();
+        if (error_bundle.string_bytes.len == 0 and error_bundle.extra.len == 0) {
+            // An empty ErrorBundle (both arrays empty) means stderr parsed to no
+            // diagnostics — a crash trace or no output at all — so the editor
+            // shows nothing; surface the failure directly instead.
+            self.showMessageToClient(
+                .Warning,
+                "Zigscient: build system: could not load the build configuration for {s}; the Zig process produced no recognizable diagnostics. See the log for details.",
+                .{build_file.flat_uri},
+            );
+        } else if (trigger != .did_save) {
+            // Diagnostics were published on the build file, but that is easy to
+            // miss — a tab scrolled out of view, or an editor with no problems
+            // view — so also pop a window, unless the user just saved and is
+            // looking at the file (there the diagnostics are the intended
+            // channel).
+            self.showMessageToClient(
+                .Warning,
+                "Zigscient: build system: could not load the build configuration for {s}; see the diagnostics on the build file and the log for details.",
+                .{build_file.flat_uri},
+            );
+        }
         return error.RunFailed;
     } else {
         try self.diagnostics_collection.pushErrorBundle(diagnostic_tag, build_file_version, null, .empty);
         try self.diagnostics_collection.publishDiagnostics();
     }
 
-    const path = try std.fs.path.resolve(self.allocator, &.{ cwd, std.mem.trimEnd(u8, get_cfg_path_run_result.stdout, " \r\n") });
+    const path = try std.fs.path.resolveAlloc(self.allocator, &.{ cwd, std.mem.trimEnd(u8, get_cfg_path_run_result.stdout, " \r\n") });
     log.debug("cfg file: {q}, prev: {?q}", .{ path, build_file.configuration.cfg_file_path });
     if (build_file.configuration.cfg_file_path) |cfg_path| {
         if (std.mem.eql(u8, path, cfg_path)) {
@@ -1144,22 +1079,22 @@ fn loadBuildConfiguration(
     }
     build_file.configuration.cfg_file_path = path;
 
-    const roots_info_file_path = try std.fs.path.resolve(self.allocator, &.{
+    const roots_info_file_path = try std.fs.path.resolveAlloc(self.allocator, &.{
         cwd,
         ".zig-cache",
-        try std.fmt.allocPrint(arena, "{s}.txt", .{std.fs.path.basename(path)}),
+        try arena.print("{s}.txt", .{std.fs.path.basename(path)}),
     });
     errdefer self.allocator.free(roots_info_file_path);
     // TODO if file exists no need to redo
 
     const serialized = c: {
         var file = std.Io.Dir.openFile(.cwd(), io, path, .{}) catch |err| {
-            log.err("Failed to open configuration file {q}: {t}", .{ path, err });
+            log.err("failed to open configuration file {q}: {t}", .{ path, err });
             return err;
         };
         defer file.close(self.io);
         break :c std.Build.Configuration.loadFile(arena, io, file) catch |err| {
-            log.err("Failed to load configuration file {q}: {t}", .{ path, err });
+            log.err("failed to load configuration file {q}: {t}", .{ path, err });
             return err;
         };
     };
@@ -1169,13 +1104,13 @@ fn loadBuildConfiguration(
     var roots_info: std.ArrayList(u8) = .empty;
     try roots_info.appendSlice(arena, "Basic Project Configuration Overview\n    Available root IDs are listed under their corresponding Compile Step, eg `ID [N]`.\n");
 
-    var stack: std.array_list.Managed(StackItem) = .init(arena);
+    var stack: std.ArrayList(StackItem) = .empty;
     const c = &serialized;
     for (c.steps, 0..) |*conf_step, step_index_usize| {
         if (conf_step.owner != .root) continue;
         if (conf_step.flags(c).tag != .top_level) continue;
 
-        try stack.append(.{ .step = @fromBackingInt(@intCast(step_index_usize)), .dep_index = 0, .depth = 0 });
+        try stack.append(arena, .{ .step = @fromBackingInt(@intCast(step_index_usize)), .dep_index = 0, .depth = 0 });
 
         // Process the graph using the stack
         while (stack.items.len > 0) {
@@ -1225,7 +1160,7 @@ fn loadBuildConfiguration(
                         if (!gop.found_existing)
                             try mods.append(self.allocator, .{
                                 .name = try self.allocator.dupe(u8, "root"),
-                                .path = try std.fs.path.resolve(self.allocator, &.{ cwd, rsf_path }),
+                                .path = try std.fs.path.resolveAlloc(self.allocator, &.{ cwd, rsf_path }),
                             });
                         try roots_info.print(arena, "{s}-> root={q}\n", .{ sub_indent, rsf_path });
                         const imports = rm.import_table.get(c).imports;
@@ -1241,7 +1176,7 @@ fn loadBuildConfiguration(
                             if (!gop.found_existing)
                                 try mods.append(self.allocator, .{
                                     .name = try self.allocator.dupe(u8, mod_import_name),
-                                    .path = try std.fs.path.resolve(self.allocator, &.{ cwd, rsf_path }),
+                                    .path = try std.fs.path.resolveAlloc(self.allocator, &.{ cwd, rsf_path }),
                                 });
                             try roots_info.print(arena, "{s}-> {s}={q}\n", .{ sub_indent, mod_import_name, rsf_path });
                         }
@@ -1269,7 +1204,7 @@ fn loadBuildConfiguration(
                 if (dep_step.owner != .root) continue;
 
                 // Push the dependency to the stack to process it next
-                try stack.append(.{
+                try stack.append(arena, .{
                     .step = dep,
                     .dep_index = 0,
                     .depth = current.depth + 1,
@@ -1287,13 +1222,13 @@ fn loadBuildConfiguration(
 
     blk: {
         const file = std.Io.Dir.createFileAbsolute(io, roots_info_file_path, .{}) catch |err| {
-            log.err("Failed to open {q} for writing: {t}", .{ roots_info_file_path, err });
+            log.err("failed to open {q} for writing: {t}", .{ roots_info_file_path, err });
             break :blk;
         };
         defer file.close(io);
         var fw = file.writer(io, &.{});
         fw.interface.writeAll(roots_info.items) catch {
-            log.err("Failed to write roots info to {q}: {t}", .{ roots_info_file_path, fw.err.? });
+            log.err("failed to write roots info to {q}: {t}", .{ roots_info_file_path, fw.err.? });
             break :blk;
         };
         roots.info_file_path = roots_info_file_path;
@@ -1438,7 +1373,7 @@ fn createBuildFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory 
         if (cfg.value.roots_index) |roots_index| build_file.configuration.roots.index = roots_index;
         if (cfg.value.relative_builtin_path) |relative_builtin_path| blk: {
             const build_file_path = URI.toFsPath(self.allocator, build_file.flat_uri) catch break :blk;
-            const absolute_builtin_path = try std.fs.path.resolve(self.allocator, &.{ build_file_path, "..", relative_builtin_path });
+            const absolute_builtin_path = try std.fs.path.resolveAlloc(self.allocator, &.{ build_file_path, "..", relative_builtin_path });
             defer self.allocator.free(absolute_builtin_path);
             build_file.builtin_uri = try URI.fromPath(self.allocator, absolute_builtin_path);
         }
@@ -1446,11 +1381,11 @@ fn createBuildFile(self: *DocumentStore, uri: Uri) error{ Canceled, OutOfMemory 
         error.Canceled => return error.Canceled,
         error.FileNotFound => {},
         else => {
-            log.debug("Failed to load config associated with build file {s} (error: {})", .{ build_file.flat_uri, err });
+            log.debug("failed to load config associated with build file {s} (error: {})", .{ build_file.flat_uri, err });
         },
     }
 
-    log.info("Loaded build file '{s}'", .{build_file.flat_uri});
+    logkv.info(log, "loaded", .{ .path = build_file.flat_uri });
 
     return build_file;
 }
@@ -1470,7 +1405,7 @@ pub fn uriAssociatedWithBuild(
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
-    var checked_uris: std.StringHashMapUnmanaged(void) = .empty;
+    var checked_uris: std.hash_map.String(void) = .empty;
     defer checked_uris.deinit(self.allocator);
 
     var package_uris: std.ArrayList(Uri) = .empty;
@@ -1498,7 +1433,7 @@ pub fn uriAssociatedWithBuild(
 /// **Thread safe** takes an exclusive lock
 fn uriInImports(
     self: *DocumentStore,
-    checked_uris: *std.StringHashMapUnmanaged(void),
+    checked_uris: *std.hash_map.String(void),
     source_uri: Uri,
     uri: Uri,
 ) error{ Canceled, OutOfMemory }!bool {
@@ -1509,7 +1444,7 @@ fn uriInImports(
     if (gop.found_existing) return false;
 
     const handle = try self.getOrLoadHandle(source_uri) orelse {
-        errdefer std.debug.assert(checked_uris.remove(source_uri));
+        errdefer assert(checked_uris.remove(source_uri));
         gop.key_ptr.* = try self.allocator.dupe(u8, source_uri);
         return false;
     };
@@ -1591,7 +1526,7 @@ fn createAndStoreDocument(
         defer self.mutex.unlock(self.io);
 
         const gop = try self.handles.getOrPut(self.allocator, uri);
-        errdefer if (!gop.found_existing) std.debug.assert(self.handles.swapRemove(uri));
+        errdefer if (!gop.found_existing) assert(self.handles.swapRemove(uri));
 
         if (gop.found_existing) {
             if (lsp_synced) {
@@ -1858,7 +1793,7 @@ pub fn uriFromFileImportStr(allocator: std.mem.Allocator, handle: *Handle, impor
     };
     defer allocator.free(base_path);
 
-    const joined_path = try std.fs.path.resolve(allocator, &.{ base_path, "..", import_str });
+    const joined_path = try std.fs.path.resolveAlloc(allocator, &.{ base_path, "..", import_str });
     defer allocator.free(joined_path);
 
     return try URI.fromPath(allocator, joined_path);

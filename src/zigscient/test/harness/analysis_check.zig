@@ -3,6 +3,7 @@
 //! See the `../analysis` subdirectory.
 
 const std = @import("std");
+const assert = std.safety.assert;
 const ls_kit = @import("ls-kit");
 const builtin = @import("builtin");
 
@@ -60,7 +61,7 @@ pub fn main(init: std.process.Init) Error!void {
             };
             zig_exe_path = try arena.dupe(u8, temp_zig_exe_path);
         } else if (std.mem.eql(u8, arg, "--zig-lib-path")) {
-            std.debug.assert(builtin.target.os.tag != .wasi);
+            assert(builtin.target.os.tag != .wasi);
             const zig_lib_path = arg_it.next() orelse {
                 std.log.err("expected argument after '--zig-lib-path'.", .{});
                 std.process.exit(1);
@@ -69,7 +70,7 @@ pub fn main(init: std.process.Init) Error!void {
                 std.log.err("failed to get current working directory: {}", .{err});
                 std.process.exit(1);
             };
-            const resolved_zig_lib_path = std.fs.path.resolve(arena, &.{ cwd, zig_lib_path }) catch |err| {
+            const resolved_zig_lib_path = std.fs.path.resolveAlloc(arena, &.{ cwd, zig_lib_path }) catch |err| {
                 std.log.err("failed to resolve zig library directory '{s}/{s}': {}", .{ cwd, zig_lib_path, err });
                 std.process.exit(1);
             };
@@ -93,9 +94,12 @@ pub fn main(init: std.process.Init) Error!void {
     var ip: InternPool = try .init(io, gpa);
     defer ip.deinit(gpa);
 
+    var client_channel: ls_kit.ClientChannel = .{ .io = io, .allocator = gpa };
+
     var diagnostics_collection: ls_kit.DiagnosticsCollection = .{
         .io = io,
         .allocator = gpa,
+        .channel = &client_channel,
     };
     defer diagnostics_collection.deinit();
 
@@ -127,12 +131,16 @@ pub fn main(init: std.process.Init) Error!void {
     }
 
     var workspaces: ls_kit.WorkspaceStore = .{};
+    var default_settings: ls_kit.Settings = .{};
+    var progress: ls_kit.Progress = ls_kit.Progress.init(&client_channel, &default_settings);
     var document_store: ls_kit.DocumentStore = .{
         .io = io,
         .allocator = gpa,
         .settings = settings,
         .diagnostics_collection = &diagnostics_collection,
         .workspaces = &workspaces,
+        .progress = &progress,
+        .channel = &client_channel,
     };
     defer workspaces.deinit(gpa);
     defer document_store.deinit();

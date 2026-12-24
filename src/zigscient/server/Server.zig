@@ -5,6 +5,7 @@
 const Server = @This();
 
 const std = @import("std");
+const assert = std.safety.assert;
 const hooks_mod = @import("../hooks.zig");
 
 const ls_kit = @import("ls-kit");
@@ -20,19 +21,29 @@ const tracy = @import("tracy");
 const InternPool = ls_kit.asta.InternPool;
 const DiagnosticsCollection = ls_kit.DiagnosticsCollection;
 const request_ids = @import("../util/request_ids.zig");
+const logkv = @import("../util/logkv.zig");
 const registry = @import("registry.zig");
 const cancel = @import("cancel.zig");
 const FeatureContext = @import("../features/FeatureContext.zig");
 const lifecycle = @import("lifecycle.zig");
 const jsonrpc = @import("transport.zig");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const autofix = @import("../features/autofix.zig");
+const BuildOnSaveSupport = @import("../build_system_support/protocol.zig").BuildOnSaveSupport;
 
 const diagnostics_gen = ls_kit.diagnostics;
 
 pub const Workspace = @import("Workspace.zig");
 const WorkspaceStore = @import("WorkspaceStore.zig");
 const Preopen = @import("Preopen.zig");
+const ClientChannel = @import("ClientChannel.zig");
+const Progress = @import("Progress.zig");
 
-const log = std.log.scoped(.ls_server);
+const loop_log = std.log.scoped(.ls_loop);
+const configuration_log = std.log.scoped(.ls_configuration);
+const show_log = std.log.scoped(.ls_transport);
+const settings_log = std.log.scoped(.ls_settings);
 
 // public fields
 io: std.Io,
@@ -103,6 +114,13 @@ ip: InternPool = undefined,
 pending_show_messages: std.ArrayList(types.window.ShowMessageParams) = .empty,
 client_capabilities: capabilities.ClientCapabilities = .{},
 diagnostics_collection: DiagnosticsCollection,
+/// Gated client-write chokepoint for component-originated traffic
+/// (notifications, server→client requests). Components hold a
+/// `*ClientChannel`; the server owns the value, so it outlives every
+/// holder (`destroy` cancels the groups before teardown).
+channel: ClientChannel,
+/// Work-done progress surface; components hold a `*Progress`.
+progress: Progress,
 workspaces: WorkspaceStore = .{},
 /// One cancellable background walk per registered workspace. Loop-owned like
 /// `workspaces`; `destroy` cancels and waits for it before the store deinits.
@@ -137,6 +155,7 @@ pub fn featureContext(server: *Server, arena: std.mem.Allocator) FeatureContext 
         .client_capabilities = &server.client_capabilities,
         .offset_encoding = server.offset_encoding,
         .diagnostics_collection = &server.diagnostics_collection,
+        .progress = &server.progress,
     };
 }
 
@@ -169,6 +188,197 @@ pub fn createResolvedSettings(settings_manager: *const settings.Manager) Documen
         .disable_compilations = settings_manager.settings.disable_compilations,
         .disable_aira = settings_manager.settings.disable_aira,
     };
+}
+
+/// Loads the frontend settings (file or system defaults) into the manager and
+/// shows load failures. Bootstrap-time, loop-thread: failures queue as
+/// `window/showMessage` while the server is `.uninitialized` and are delivered
+/// when `initialize` is handled.
+pub fn loadFrontendSettings(server: *Server, maybe_settings_path: ?[]const u8) error{ Canceled, OutOfMemory }!void {
+    var loaded = try server.settings_manager.loadValues(server.allocator, maybe_settings_path);
+    defer loaded.deinit(server.allocator);
+    for (loaded.messages) |msg| {
+        server.showMessage(.Error, "{s}", .{msg});
+    }
+}
+
+/// Resolves the manager's pending changes and applies them: shows validation
+/// messages, publishes the resolved settings into the document store, and
+/// invalidates/regenerates what the changes affect.
+/// Loop-thread policy: message queueing and the `.initialized` gates read
+/// `server.status`.
+pub fn resolveAndApply(server: *Server) error{ Canceled, OutOfMemory }!void {
+    var result = try server.settings_manager.resolveSettings(server.allocator);
+    defer result.deinit(server.allocator);
+
+    for (result.messages) |msg| {
+        server.showMessage(.Error, "{s}", .{msg});
+    }
+
+    const new_zig_exe_path: bool = result.did_change.zig_exe_path;
+    const new_zig_lib_path: bool = result.did_change.zig_lib_path;
+    const new_force_autofix: bool = result.did_change.force_autofix;
+    const disable_compilations_did_change: bool = result.did_change.disable_compilations;
+
+    server.document_store.settings = Server.createResolvedSettings(server.settings_manager);
+
+    if (server.status == .initialized and DocumentStore.supports_build_system) {
+        if (new_zig_exe_path or new_zig_lib_path) {
+            // Snapshot under the store mutex: `wait_group` workers can insert
+            // into `build_files` (build-file loads) while this loop runs.
+            var build_file_uris = try server.document_store.snapshotBuildFileUris(server.allocator);
+            defer build_file_uris.deinit(server.allocator);
+            for (build_file_uris.items) |build_file_uri| {
+                server.document_store.invalidateBuildFile(build_file_uri, .other);
+            }
+        }
+        if (disable_compilations_did_change) {
+            for (server.workspaces.values()) |wrkspc| {
+                const bld_doc_uri = wrkspc.buildFileUri() orelse continue;
+                const bld_doc = server.document_store.getBuildFile(bld_doc_uri) orelse continue;
+                try bld_doc.triggerRedoCompilation(&server.document_store);
+            }
+        }
+    }
+
+    if (server.status == .initialized and
+        (new_zig_exe_path or new_zig_lib_path) and
+        server.client_capabilities.supports_publish_diagnostics)
+    {
+        // Snapshot under the store mutex: `wait_group` workers can insert into
+        // `handles` (lazy loads) while diagnostics are regenerated below.
+        var handles_snapshot = try server.document_store.snapshotHandles(server.allocator);
+        defer handles_snapshot.deinit(server.allocator);
+        for (handles_snapshot.items) |handle| {
+            if (!handle.isLspSynced()) continue;
+            server.generateDiagnostics(handle);
+        }
+    }
+
+    // <---------------------------------------------------------->
+    //  don't modify settings after here, only show messages
+    // <---------------------------------------------------------->
+
+    check: {
+        if (!std.process.can_spawn) break :check;
+        if (server.status != .initialized) break :check;
+
+        // TODO there should a way to suppress this message
+        if (server.settings_manager.zig_info == null) {
+            server.showMessage(.Warning, "The `zig` executable could not be found.", .{});
+        } else if (server.settings_manager.zig_lib_dir == null) {
+            server.showMessage(.Warning, "The Zig standard library directory could not be resolved.", .{});
+        }
+    }
+
+    check: {
+        if (server.status != .initialized) break :check;
+
+        switch (server.settings_manager.bss_check) {
+            .pending, .success => break :check,
+            .failure_self_exe_path_null => {
+                server.showMessage(
+                    .Warning,
+                    "Zigscient: build system: could not determine the path to the server executable; build-system support is unavailable.",
+                    .{},
+                );
+            },
+            .failure_unsupported_zig_version => {
+                const zig_version = server.settings_manager.zig_info.?.version;
+
+                server.showMessage(
+                    .Warning,
+                    "Zigscient: build system: unsupported Zig version `{f}`. Minimum supported Zig version is {q}.",
+                    .{ zig_version, build_options.minimum_runtime_zig_version_string },
+                );
+            },
+            .failure_unsupported_config_format => {
+                const zig_version = server.settings_manager.zig_info.?.version;
+
+                server.showMessage(
+                    .Warning,
+                    "Zigscient: build system: Zig `{f}` writes build configurations in a format this Zigscient cannot read (built against Zig `{f}`); build-system support is unavailable. Check for a newer Zigscient version.",
+                    .{ zig_version, builtin.zig_version },
+                );
+            },
+        }
+    }
+
+    if (server.settings_manager.settings.enable_build_on_save orelse false) {
+        if (!BuildOnSaveSupport.isSupportedComptime()) {
+            // This message is not very helpful but it relatively uncommon to happen anyway.
+            settings_log.info("'enable_build_on_save' is ignored because build-on-save is not supported by this build of the server", .{});
+        } else if (server.status == .initialized and (server.settings_manager.settings.zig_exe_path == null or server.settings_manager.zig_lib_dir == null)) {
+            settings_log.warn("'enable_build_on_save' is ignored because Zig could not be found", .{});
+        } else if (server.status == .initialized and !server.client_capabilities.supports_publish_diagnostics) {
+            settings_log.warn("'enable_build_on_save' is ignored because it is not supported by {s}", .{server.client_capabilities.client_name orelse "your editor"});
+        } else if (server.status == .initialized and server.settings_manager.bss_check != .success) {
+            settings_log.warn("'enable_build_on_save' is ignored because the Build System check failed", .{});
+        } else if (server.status == .initialized and server.settings_manager.zig_info != null) {
+            switch (BuildOnSaveSupport.isSupportedRuntime(server.settings_manager.zig_info.?.version)) {
+                .supported => {},
+                .invalid_linux_kernel_version => |*utsname_release| settings_log.warn("build-on-save cannot run in watch mode because the Linux version '{s}' could not be parsed", .{std.mem.sliceTo(utsname_release, 0)}),
+                .unsupported_linux_kernel_version => |kernel_version| settings_log.warn("build-on-save cannot run in watch mode because it is not supported by Linux '{f}' (requires at least {f})", .{ kernel_version, BuildOnSaveSupport.minimum_linux_version }),
+                .unsupported_zig_version => settings_log.warn("build-on-save cannot run in watch mode because it is not supported on {t} with Zig {f} (requires ≥ {f})", .{ builtin.os.tag, server.settings_manager.zig_info.?.version, BuildOnSaveSupport.minimum_zig_version }),
+                .unsupported_os => settings_log.warn("build-on-save cannot run in watch mode because it is not supported on {t}", .{builtin.os.tag}),
+            }
+        }
+    }
+
+    if (new_force_autofix) {
+        switch (autofix.workaround(server.featureContext(server.allocator))) {
+            .none => {},
+            .unavailable => {
+                settings_log.warn("`force_autofix` is ignored because it is not supported by {s}", .{server.client_capabilities.client_name orelse "your editor"});
+            },
+            .on_save, .will_save_wait_until => |workaround| {
+                settings_log.info("autofix workaround enabled: '{t}'", .{workaround});
+            },
+        }
+    }
+}
+
+/// Send a `window/showMessage` notification to the client that will display a message in the user interface.
+/// Loop-thread policy: the queueing decision reads and writes `status` and
+/// `pending_show_messages`, which only the loop thread touches.
+pub fn showMessage(
+    server: *Server,
+    message_type: types.window.MessageType,
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    var message = server.allocator.print(fmt, args) catch return;
+    defer server.allocator.free(message);
+    switch (message_type) {
+        .Error => show_log.err("{s}", .{message}),
+        .Warning => show_log.warn("{s}", .{message}),
+        .Info => show_log.info("{s}", .{message}),
+        .Log, .Debug => show_log.debug("{s}", .{message}),
+        _ => show_log.debug("{s}", .{message}),
+    }
+    switch (server.status) {
+        .uninitialized => {
+            server.pending_show_messages.ensureUnusedCapacity(server.allocator, 1) catch return;
+            server.pending_show_messages.appendAssumeCapacity(.{
+                .type = message_type,
+                .message = message,
+            });
+            // Ownership moved into `pending_show_messages`; clear so the defer above does not free it.
+            message = "";
+            return;
+        },
+        .initializing,
+        .initialized,
+        => {},
+        .shutdown,
+        .exiting_success,
+        .exiting_failure,
+        => return,
+    }
+    server.channel.notify("window/showMessage", types.window.ShowMessageParams{
+        .type = message_type,
+        .message = message,
+    }) catch |err| show_log.warn("failed to show message: {}", .{err});
 }
 
 const SupportedRequests = registry.Requests;
@@ -297,7 +507,7 @@ fn isCancellableRequest(message: Message) bool {
 /// it from the table before the arena deinits. `null` on OOM: the request
 /// runs un-cancellable, which must never fail the request (accepted residual).
 fn registerForCancel(server: *Server, arena: std.mem.Allocator, message: Message) ?*cancel.Token {
-    std.debug.assert(isCancellableRequest(message));
+    assert(isCancellableRequest(message));
     const request = switch (message) {
         .request => |request| request,
         else => unreachable, // guaranteed by the predicate
@@ -338,13 +548,20 @@ pub fn create(options: CreateOptions) std.mem.Allocator.Error!*Server {
             .settings = undefined, // set below
             .workspaces = &server.workspaces,
             .diagnostics_collection = &server.diagnostics_collection,
-            .write_gate = &server.client_writes_closed,
+            .progress = &server.progress,
+            .channel = &server.channel,
         },
         .diagnostics_collection = .{
             .io = io,
             .allocator = allocator,
-            .write_gate = &server.client_writes_closed,
+            .channel = &server.channel,
         },
+        .channel = .{
+            .io = io,
+            .allocator = allocator,
+            .gate = &server.client_writes_closed,
+        },
+        .progress = Progress.init(&server.channel, &server.settings_manager.settings),
         .cancel_table = cancel.Table.init(io, allocator),
         .preopen = Preopen.init(io, allocator),
     };
@@ -366,7 +583,7 @@ pub fn destroy(server: *Server) void {
     // before the arena deinits and the loop's disposal sites remove the
     // rest. `cancel` above blocks until the tasks finished, so a non-zero
     // count here is a forgotten deregistration.
-    std.debug.assert(server.cancel_table.count() == 0);
+    assert(server.cancel_table.count() == 0);
     server.cancel_table.deinit();
     server.preopen.deinit();
     server.document_store.deinit();
@@ -381,8 +598,7 @@ pub fn destroy(server: *Server) void {
 
 pub fn setTransport(server: *Server, transport: *lsp.Transport) void {
     server.transport = transport;
-    server.diagnostics_collection.transport = transport;
-    server.document_store.transport = transport;
+    server.channel.transport = transport;
 }
 
 pub fn keepRunning(server: Server) bool {
@@ -401,7 +617,7 @@ pub fn keepRunning(server: Server) bool {
 /// without `loop`) there is no loop thread, so the assertion is skipped.
 pub fn assertLoopThread(server: *const Server) void {
     const loop_thread = server.loop_thread orelse return;
-    std.debug.assert(loop_thread == std.Thread.getCurrentId());
+    assert(loop_thread == std.Thread.getCurrentId());
 }
 
 pub const LoopError = std.mem.Allocator.Error ||
@@ -413,8 +629,8 @@ pub const LoopError = std.mem.Allocator.Error ||
 
 /// The server's main loop
 pub fn loop(server: *Server) LoopError!void {
-    std.debug.assert(server.transport != null);
-    std.debug.assert(server.loop_thread == null); // one loop per server
+    assert(server.transport != null);
+    assert(server.loop_thread == null); // one loop per server
     server.loop_thread = std.Thread.getCurrentId();
     defer server.loop_thread = null;
     defer server.wait_group.cancel(server.io);
@@ -471,7 +687,7 @@ pub fn loop(server: *Server) LoopError!void {
             // the arena are disposed here, in the same order.
             if (inbound.token) |token| {
                 if (token.isCancelled()) {
-                    log.debug("skipping {f}: cancelled before dispatch", .{fmtMessage(inbound.message)});
+                    loop_log.debug("skipping {f}: cancelled before dispatch", .{fmtMessage(inbound.message)});
                     // Cleanup is a `defer`, not a trailing sequence: `try`
                     // propagates `error.Canceled` in the type even though the
                     // current write path cannot produce it. If that ever
@@ -529,12 +745,34 @@ pub fn loop(server: *Server) LoopError!void {
                     // Debug-only, so an editor session can be profiled after the fact
                     // without changing behavior. 1ms threshold keeps it quiet.
                     if (handled_ns > std.time.ns_per_ms) {
-                        log.debug("{t} {f}: waited {d}us for in-flight work, handled in {d}us", .{
-                            dispatch,
-                            fmtMessage(inbound.message),
-                            @divTrunc(waited_ns, std.time.ns_per_us),
-                            @divTrunc(handled_ns - waited_ns, std.time.ns_per_us),
-                        });
+                        const waited_us = @divTrunc(waited_ns, std.time.ns_per_us);
+                        const handled_us = @divTrunc(handled_ns - waited_ns, std.time.ns_per_us);
+                        // Requests and notifications are identified by their LSP
+                        // method; responses by the id of the request they answer
+                        // (null only on parse-error responses).
+                        switch (inbound.message) {
+                            .response => |response| logkv.debug(loop_log, "dispatch", .{
+                                .mode = dispatch,
+                                .type = "response",
+                                .id = response.id,
+                                .waited_us = waited_us,
+                                .handled_us = handled_us,
+                            }),
+                            .request => |request| logkv.debug(loop_log, "dispatch", .{
+                                .mode = dispatch,
+                                .type = "request",
+                                .method = methodName(request.params),
+                                .waited_us = waited_us,
+                                .handled_us = handled_us,
+                            }),
+                            .notification => |notification| logkv.debug(loop_log, "dispatch", .{
+                                .mode = dispatch,
+                                .type = "notification",
+                                .method = methodName(notification.params),
+                                .waited_us = waited_us,
+                                .handled_us = handled_us,
+                            }),
+                        }
                     }
                 },
             }
@@ -650,7 +888,7 @@ fn readerLoop(server: *Server, queue: *std.Io.Queue(Entry)) LoopError!void {
                     // move this after the send.
                     shutdown_seen = true;
                     server.answerShutdown(id) catch |err| {
-                        log.debug("reader lane could not answer shutdown: {}", .{err});
+                        loop_log.debug("reader lane could not answer shutdown: {}", .{err});
                         // Hand it to the loop's ordered path instead; it will answer.
                         try enqueue(server, queue, .{ .message = .{ .message = message, .arena = arena.state, .json = json, .token = token } });
                         continue;
@@ -713,7 +951,7 @@ fn discardBacklog(server: *Server, reader: *Reader) LoopError!void {
                 return;
             },
             .message => |inbound| {
-                log.debug("discarding {f} read before shutdown", .{fmtMessage(inbound.message)});
+                loop_log.debug("discarding {f} read before shutdown", .{fmtMessage(inbound.message)});
                 disposeInbound(server, inbound);
             },
         }
@@ -739,7 +977,7 @@ fn destroyReader(server: *Server, reader: *Reader) void {
 
 fn stopReader(server: *Server, reader: *Reader) void {
     if (reader.future.cancel(server.io)) |_| {} else |err| {
-        log.debug("reader lane stopped with: {}", .{err});
+        loop_log.debug("reader lane stopped with: {}", .{err});
     }
     destroyReader(server, reader);
 }
@@ -780,8 +1018,7 @@ fn answerShutdown(server: *Server, id: lsp.JsonRPCMessage.ID) error{ Canceled, O
     // is owed this response even though its `exit` is not read yet.
     server.client_writes_closed.store(true, .release);
 
-    const json_message = try jsonrpc.sendToClientResponse(server, id, @as(?void, null));
-    server.allocator.free(json_message);
+    try jsonrpc.sendToClientResponse(&server.channel, id, @as(?void, null));
 }
 
 fn shutdownObserved(server: *const Server) bool {
@@ -824,11 +1061,10 @@ pub fn setInitializedObserved(server: *Server, value: bool) void {
 /// Test-only seam for the post-handler cancellation verdict: a cancel during a
 /// running handler is hard to make deterministic through real dispatch, so
 /// this exercises `processMessage` directly with a token the test pre-cancels.
-/// Parses `json` in `arena`; a returned message, if any, is caller-owned (free
-/// it with `server.allocator`). Production code never calls this.
-pub fn testProcessMessage(server: *Server, arena: std.mem.Allocator, json: []const u8, token: ?*cancel.Token) Error!?[]u8 {
+/// Parses `json` in `arena`. Production code never calls this.
+pub fn testProcessMessage(server: *Server, arena: std.mem.Allocator, json: []const u8, token: ?*cancel.Token) Error!void {
     const message = parseMessage(arena, json) catch return error.ParseError;
-    return server.processMessage(arena, message, token);
+    try server.processMessage(arena, message, token);
 }
 
 /// Test hook call sites; the only readers of `test_hooks`. Comptime-
@@ -880,12 +1116,12 @@ fn responseIdText(id: ?lsp.JsonRPCMessage.ID) []const u8 {
     const resolved = id orelse return "";
     return switch (resolved) {
         .string => |s| s,
-        .number => |n| std.fmt.bufPrint(&numeric_response_id_buf, "{d}", .{n}) catch "?",
+        .number => |n| std.mem.print(&numeric_response_id_buf, "{d}", .{n}) catch "?",
     };
 }
 
 pub fn sendRequestSync(server: *Server, arena: std.mem.Allocator, comptime method: []const u8, params: lsp.ParamsType(method)) Error!lsp.ResultType(method) {
-    comptime std.debug.assert(lsp.isRequestMethod(method));
+    comptime assert(lsp.isRequestMethod(method));
     const tracy_zone = tracy.traceNamed(@src(), "sendRequestSync(" ++ method ++ ")");
     defer tracy_zone.end();
     tracy_zone.setName(method);
@@ -898,7 +1134,7 @@ pub fn sendRequestSync(server: *Server, arena: std.mem.Allocator, comptime metho
 }
 
 pub fn sendNotificationSync(server: *Server, arena: std.mem.Allocator, comptime method: []const u8, params: lsp.ParamsType(method)) Error!void {
-    comptime std.debug.assert(lsp.isNotificationMethod(method));
+    comptime assert(lsp.isNotificationMethod(method));
     const tracy_zone = tracy.traceNamed(@src(), "sendNotificationSync(" ++ method ++ ")");
     defer tracy_zone.end();
     tracy_zone.setName(method);
@@ -907,7 +1143,7 @@ pub fn sendNotificationSync(server: *Server, arena: std.mem.Allocator, comptime 
     return @field(descriptor.Module, descriptor.func)(server, arena, params);
 }
 
-fn processMessage(server: *Server, arena: std.mem.Allocator, message: Message, token: ?*cancel.Token) Error!?[]u8 {
+fn processMessage(server: *Server, arena: std.mem.Allocator, message: Message, token: ?*cancel.Token) Error!void {
     const tracy_zone = tracy.trace(@src());
     defer tracy_zone.end();
 
@@ -917,7 +1153,7 @@ fn processMessage(server: *Server, arena: std.mem.Allocator, message: Message, t
 
     switch (message) {
         .request => |request| switch (request.params) {
-            .other => return try jsonrpc.sendToClientResponse(server, request.id, @as(?void, null)),
+            .other => try jsonrpc.sendToClientResponse(&server.channel, request.id, @as(?void, null)),
             inline else => |params, method| {
                 const result = try server.sendRequestSync(arena, @tagName(method), params);
                 if (hooks_mod.enabled) server.reportHandler(@tagName(method));
@@ -930,7 +1166,7 @@ fn processMessage(server: *Server, arena: std.mem.Allocator, message: Message, t
                 if (token) |t| {
                     if (t.isCancelled()) return error.RequestCancelled;
                 }
-                return try jsonrpc.sendToClientResponse(server, request.id, result);
+                try jsonrpc.sendToClientResponse(&server.channel, request.id, result);
             },
         },
         .notification => |notification| switch (notification.params) {
@@ -939,7 +1175,6 @@ fn processMessage(server: *Server, arena: std.mem.Allocator, message: Message, t
         },
         .response => |response| try server.handleResponse(response),
     }
-    return null;
 }
 
 /// Runs one already-validated message. `arena` must stay alive until this
@@ -957,12 +1192,10 @@ fn processMessageReportError(
     // its defer before calling. Keep both orderings.
     defer if (token) |t| server.cancel_table.remove(t);
 
-    if (server.processMessage(arena, message, token)) |json_message| {
-        if (json_message) |jm| server.allocator.free(jm);
-    } else |err| {
+    server.processMessage(arena, message, token) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         try server.reportMessageError(message, err);
-    }
+    };
 }
 
 /// Detached-task entry point. The loop hands over the parse arena by value so
@@ -984,10 +1217,10 @@ fn reportMessageError(server: *Server, message: Message, err: Error) std.Io.Canc
     // A cancellation is expected client behavior, not a server failure: log
     // at debug and skip the error-return trace.
     if (err == error.RequestCancelled) {
-        log.debug("discarding the result of {f}: cancelled", .{fmtMessage(message)});
+        loop_log.debug("discarding the result of {f}: cancelled", .{fmtMessage(message)});
         return server.sendErrorMessage(message, err);
     }
-    log.err("failed to process {f}: {}", .{ fmtMessage(message), err });
+    loop_log.err("failed to process {f}: {}", .{ fmtMessage(message), err });
     if (@errorReturnTrace()) |trace| {
         std.debug.dumpErrorReturnTrace(trace);
     }
@@ -1000,9 +1233,9 @@ fn reportMessageError(server: *Server, message: Message, err: Error) std.Io.Canc
 /// error. A request still gets the protocol-mandated `InvalidRequest`.
 fn rejectMessage(server: *Server, message: Message, err: Error) std.Io.Cancelable!void {
     if (server.status == .shutdown) {
-        log.debug("rejecting {f} after shutdown: {}", .{ fmtMessage(message), err });
+        loop_log.debug("rejecting {f} after shutdown: {}", .{ fmtMessage(message), err });
     } else {
-        log.err("failed to process {f}: {}", .{ fmtMessage(message), err });
+        loop_log.err("failed to process {f}: {}", .{ fmtMessage(message), err });
         if (@errorReturnTrace()) |trace| {
             std.debug.dumpErrorReturnTrace(trace);
         }
@@ -1013,7 +1246,10 @@ fn rejectMessage(server: *Server, message: Message, err: Error) std.Io.Cancelabl
 fn sendErrorMessage(server: *Server, message: Message, err: Error) std.Io.Cancelable!void {
     switch (message) {
         .request => |request| {
-            const json_message = jsonrpc.sendToClientResponseError(server, request.id, .{
+            // Best-effort: if the error response itself cannot be written
+            // there is no channel left to report it on — the log line above
+            // is the record.
+            jsonrpc.sendToClientResponseError(&server.channel, request.id, .{
                 .code = @fromBackingInt(@intCast(switch (err) {
                     error.Canceled => unreachable, // checked by the caller
                     error.OutOfMemory => @backingInt(types.ErrorCodes.InternalError),
@@ -1029,11 +1265,7 @@ fn sendErrorMessage(server: *Server, message: Message, err: Error) std.Io.Cancel
                     error.RequestCancelled => @backingInt(types.LSPErrorCodes.RequestCancelled),
                 })),
                 .message = @errorName(err),
-            }) catch |send_err| switch (send_err) {
-                error.Canceled => return error.Canceled,
-                else => return,
-            };
-            server.allocator.free(json_message);
+            }) catch {};
         },
         .notification, .response => return,
     }
@@ -1096,14 +1328,14 @@ fn handleResponse(server: *Server, response: lsp.JsonRPCMessage.Response) Error!
     defer tracy_zone.end();
 
     if (response.id == null) {
-        log.warn("received response from client without id", .{});
+        loop_log.warn("received response from client without id", .{});
         return;
     }
 
     const id: []const u8 = switch (response.id.?) {
         .string => |id| id,
         .number => |id| {
-            log.warn("received response from client with numeric id '{d}' that has no handler", .{id});
+            loop_log.warn("received response from client with numeric id '{d}' that has no handler", .{id});
             return;
         },
     };
@@ -1111,32 +1343,32 @@ fn handleResponse(server: *Server, response: lsp.JsonRPCMessage.Response) Error!
     const result = switch (response.result_or_error) {
         .result => |result| result,
         .@"error" => |err| {
-            log.err("error response for '{s}': {}, {s}", .{ id, err.code, err.message });
+            loop_log.err("error response for '{s}': {}, {s}", .{ id, err.code, err.message });
             if (std.mem.eql(u8, id, request_ids.configuration)) {
-                log.debug("configuration: response #{d} failed", .{server.config_request_seq});
+                logkv.debug(configuration_log, "response_failed", .{ .seq = server.config_request_seq });
                 server.config_request_in_flight = false;
                 // Do not re-request here: a client that errors on
                 // `workspace/configuration` would then be asked forever. A later
                 // change starts a fresh round.
                 if (server.config_request_pending) {
                     server.config_request_pending = false;
-                    log.warn("dropping a pending configuration request after the client returned an error", .{});
+                    configuration_log.warn("dropping a pending configuration request after the client returned an error", .{});
                 }
-                try settings.resolveSettings(server);
+                try server.resolveAndApply();
             }
             return;
         },
     };
 
     if (std.mem.eql(u8, id, request_ids.configuration)) {
-        log.debug("configuration: response #{d} handled", .{server.config_request_seq});
+        logkv.debug(configuration_log, "response_handled", .{ .seq = server.config_request_seq });
         const handled = lifecycle.handleConfiguration(server, result orelse .null);
         // Clear the in-flight flag *before* the follow-up, otherwise
         // `requestConfiguration` would see it still set and only re-arm `pending`.
         server.config_request_in_flight = false;
         if (handled) |_| {
             server.sendPendingConfigurationRequest() catch |err| {
-                log.err("failed to send follow-up configuration request: {}", .{err});
+                configuration_log.err("failed to send follow-up configuration request: {}", .{err});
             };
         } else |_| {}
         try handled;
@@ -1148,7 +1380,7 @@ fn handleResponse(server: *Server, response: lsp.JsonRPCMessage.Response) Error!
     {
         // Responses we deliberately ignore; the request itself already did its job.
     } else {
-        log.warn("received response from client with string id '{s}' that has no handler", .{id});
+        loop_log.warn("received response from client with string id '{s}' that has no handler", .{id});
     }
 }
 
@@ -1169,4 +1401,10 @@ fn formatMessage(message: Message, writer: *std.Io.Writer) std.Io.Writer.Error!v
 
 fn fmtMessage(message: Message) std.fmt.Alt(Message, formatMessage) {
     return .{ .data = message };
+}
+
+/// The LSP method name for a params union: the union's active tag is the
+/// method name (`other` for methods not in the registry).
+fn methodName(params: anytype) []const u8 {
+    return @tagName(std.meta.activeTag(params));
 }

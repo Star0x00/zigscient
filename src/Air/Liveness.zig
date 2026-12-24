@@ -5,14 +5,15 @@
 //! Some instructions are special, such as:
 //! * Conditional Branches
 //! * Switch Branches
+const Liveness = @This();
+
 const std = @import("std");
 const log = std.log.scoped(.liveness);
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Log2Int = std.math.Log2Int;
 const Writer = std.Io.Writer;
 
-const Liveness = @This();
 const traceNamed = @import("../tracy.zig").traceNamed;
 const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
@@ -1513,7 +1514,7 @@ fn AnalyzeBigOperands(comptime pass: LivenessPass) type {
         fn finish(big: *Self) !void {
             const gpa = big.a.gpa;
 
-            std.lang.assert(big.operands_remaining == 0);
+            assert(big.operands_remaining == 0);
 
             switch (pass) {
                 .loop_analysis => {},

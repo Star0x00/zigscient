@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 
 const BigInt = @import("fp_bigint.zig").BigInt;
 
@@ -947,7 +947,7 @@ fn Engine(comptime Float: type) type {
 
             // round half-to-even
             const r = start + nd;
-            var sticky = !e.frac.isZero() or std.mem.indexOfNone(u8, s[r + 1 .. i], "0") != null;
+            var sticky = !e.frac.isZero() or std.mem.findNone(u8, s[r + 1 .. i], "0") != null;
             for (e.int_chunks) |x| {
                 sticky = sticky or x != 0;
             }

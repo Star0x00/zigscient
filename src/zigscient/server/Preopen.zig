@@ -14,6 +14,7 @@
 const Preopen = @This();
 
 const std = @import("std");
+const assert = std.safety.assert;
 const hooks_mod = @import("../hooks.zig");
 
 const Workspace = @import("Workspace.zig");
@@ -36,6 +37,10 @@ pub const TestHooks = if (hooks_mod.enabled) struct {
     walk_gate_id: ?WorkspaceId = null,
     walk_cancelled: ?*std.Io.Event = null,
     walk_finished: ?*std.Io.Event = null,
+    /// When true, `enqueue` fails with `OutOfMemory` before allocating the
+    /// walk context or touching the registry. A seam failure, independent of
+    /// allocation order or sizes.
+    enqueue_fail: bool = false,
 } else struct {};
 
 const TestWalkHooks = if (hooks_mod.enabled) struct {
@@ -55,7 +60,7 @@ group: std.Io.Group = .init,
 /// `lockUncancelable` and no I/O. Walk teardown removes its entry under this
 /// lock before freeing.
 mutex: std.Io.Mutex = .init,
-active: std.AutoHashMapUnmanaged(WorkspaceId, *Walk) = .empty,
+active: std.hash_map.Auto(WorkspaceId, *Walk) = .empty,
 test_hooks: TestHooks = .{},
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator) Preopen {
@@ -66,7 +71,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator) Preopen {
 /// returns the registry is empty and every walk has freed its context.
 pub fn deinit(self: *Preopen) void {
     self.group.cancel(self.io);
-    std.debug.assert(self.active.count() == 0);
+    assert(self.active.count() == 0);
     self.active.deinit(self.allocator);
 }
 
@@ -81,6 +86,10 @@ pub fn enqueue(
     id: WorkspaceId,
     uri: []const u8,
 ) error{OutOfMemory}!void {
+    if (comptime hooks_mod.enabled) {
+        if (self.test_hooks.enqueue_fail) return error.OutOfMemory;
+    }
+
     const walk = try allocator.create(Walk);
     errdefer allocator.destroy(walk);
 

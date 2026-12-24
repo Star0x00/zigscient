@@ -2,6 +2,7 @@
 //! This is not the main implementation of the server's code completions!
 
 const std = @import("std");
+const assert = std.safety.assert;
 const InternPool = @import("InternPool.zig");
 const types = @import("lsp").types;
 
@@ -13,7 +14,7 @@ pub fn dotCompletions(
     ip: *InternPool,
     index: InternPool.Index,
 ) error{OutOfMemory}!void {
-    std.debug.assert(index != .none);
+    assert(index != .none);
 
     const val: InternPool.Index = index;
     const ty: InternPool.Index = ip.typeOf(index);
@@ -24,7 +25,7 @@ pub fn dotCompletions(
                 try completions.append(arena, .{
                     .label = "*",
                     .kind = .Operator,
-                    .detail = try std.fmt.allocPrint(arena, "{f}", .{pointer_info.elem_type.fmt(ip)}),
+                    .detail = try arena.print("{f}", .{pointer_info.elem_type.fmt(ip)}),
                 });
                 break :blk .{ pointer_info.elem_type, true };
             },
@@ -49,9 +50,9 @@ pub fn dotCompletions(
                         try completions.ensureUnusedCapacity(arena, names.len);
                         for (names) |name| {
                             completions.appendAssumeCapacity(.{
-                                .label = try std.fmt.allocPrint(arena, "{f}", .{ip.fmtId(name)}),
+                                .label = try arena.print("{f}", .{ip.fmtId(name)}),
                                 .kind = .Constant,
-                                .detail = try std.fmt.allocPrint(arena, "error.{f}", .{ip.fmtId(name)}),
+                                .detail = try arena.print("error.{f}", .{ip.fmtId(name)}),
                             });
                         }
                     },
@@ -61,7 +62,7 @@ pub fn dotCompletions(
                         try completions.ensureUnusedCapacity(arena, enum_info.fields.count());
                         for (enum_info.fields.keys()) |name| {
                             completions.appendAssumeCapacity(.{
-                                .label = try std.fmt.allocPrint(arena, "{f}", .{name.fmt(&ip.string_pool)}),
+                                .label = try arena.print("{f}", .{name.fmt(&ip.string_pool)}),
                                 .kind = .EnumMember,
                                 // include field.val?
                             });
@@ -80,25 +81,25 @@ pub fn dotCompletions(
                         .{
                             .label = "*",
                             .kind = .Operator,
-                            .detail = try std.fmt.allocPrint(arena, "{f}", .{pointer_info.elem_type.fmt(ip)}),
+                            .detail = try arena.print("{f}", .{pointer_info.elem_type.fmt(ip)}),
                         },
                         .{
                             .label = "?",
                             .kind = .Operator,
-                            .detail = try std.fmt.allocPrint(arena, "{f}", .{inner_ty.fmt(ip)}),
+                            .detail = try arena.print("{f}", .{inner_ty.fmt(ip)}),
                         },
                     });
                 }
             },
             .slice => {
-                const formatted = try std.fmt.allocPrint(arena, "{f}", .{inner_ty.fmt(ip)});
-                std.debug.assert(std.mem.startsWith(u8, formatted, "[]"));
+                const formatted = try arena.print("{f}", .{inner_ty.fmt(ip)});
+                assert(std.mem.startsWith(u8, formatted, "[]"));
 
                 try completions.appendSlice(arena, &.{
                     .{
                         .label = "ptr",
                         .kind = .Field,
-                        .detail = try std.fmt.allocPrint(arena, "ptr: [*]{s}", .{formatted["[]".len..]}),
+                        .detail = try arena.print("ptr: [*]{s}", .{formatted["[]".len..]}),
                     },
                     .{
                         .label = "len",
@@ -112,7 +113,7 @@ pub fn dotCompletions(
             try completions.append(arena, .{
                 .label = "len",
                 .kind = .Field,
-                .detail = try std.fmt.allocPrint(arena, "usize = {d}", .{array_info.len}),
+                .detail = try arena.print("usize = {d}", .{array_info.len}),
             });
         },
         .struct_type => |struct_index| {
@@ -120,9 +121,9 @@ pub fn dotCompletions(
             try completions.ensureUnusedCapacity(arena, struct_info.fields.count());
             for (struct_info.fields.keys(), struct_info.fields.values()) |name, field| {
                 completions.appendAssumeCapacity(.{
-                    .label = try std.fmt.allocPrint(arena, "{f}", .{ip.fmtId(name)}),
+                    .label = try arena.print("{f}", .{ip.fmtId(name)}),
                     .kind = .Field,
-                    .detail = try std.fmt.allocPrint(arena, "{f}: {f}", .{
+                    .detail = try arena.print("{f}: {f}", .{
                         name.fmt(&ip.string_pool),
                         fmtFieldDetail(ip, field),
                     }),
@@ -133,7 +134,7 @@ pub fn dotCompletions(
             try completions.append(arena, .{
                 .label = "?",
                 .kind = .Operator,
-                .detail = try std.fmt.allocPrint(arena, "{f}", .{optional_info.payload_type.fmt(ip)}),
+                .detail = try arena.print("{f}", .{optional_info.payload_type.fmt(ip)}),
             });
         },
         .enum_type => |enum_index| {
@@ -141,9 +142,9 @@ pub fn dotCompletions(
             try completions.ensureUnusedCapacity(arena, enum_info.fields.count());
             for (enum_info.fields.keys(), enum_info.values.keys()) |name, field_value| {
                 completions.appendAssumeCapacity(.{
-                    .label = try std.fmt.allocPrint(arena, "{f}", .{ip.fmtId(name)}),
+                    .label = try arena.print("{f}", .{ip.fmtId(name)}),
                     .kind = .Field,
-                    .detail = try std.fmt.allocPrint(arena, "{f}", .{field_value.fmt(ip)}),
+                    .detail = try arena.print("{f}", .{field_value.fmt(ip)}),
                 });
             }
         },
@@ -152,25 +153,25 @@ pub fn dotCompletions(
             try completions.ensureUnusedCapacity(arena, union_info.fields.count());
             for (union_info.fields.keys(), union_info.fields.values()) |name, field| {
                 completions.appendAssumeCapacity(.{
-                    .label = try std.fmt.allocPrint(arena, "{f}", .{ip.fmtId(name)}),
+                    .label = try arena.print("{f}", .{ip.fmtId(name)}),
                     .kind = .Field,
                     .detail = if (field.alignment != 0)
-                        try std.fmt.allocPrint(arena, "{f}: align({d}) {f}", .{ ip.fmtId(name), field.alignment, field.ty.fmt(ip) })
+                        try arena.print("{f}: align({d}) {f}", .{ ip.fmtId(name), field.alignment, field.ty.fmt(ip) })
                     else
-                        try std.fmt.allocPrint(arena, "{f}: {f}", .{ ip.fmtId(name), field.ty.fmt(ip) }),
+                        try arena.print("{f}: {f}", .{ ip.fmtId(name), field.ty.fmt(ip) }),
                 });
             }
         },
         .tuple_type => |tuple_info| {
-            std.debug.assert(tuple_info.types.len == tuple_info.values.len);
+            assert(tuple_info.types.len == tuple_info.values.len);
             const tuple_types = try tuple_info.types.dupe(arena, ip);
 
             try completions.ensureUnusedCapacity(arena, tuple_info.types.len);
             for (tuple_types, 0..) |tuple_ty, i| {
                 completions.appendAssumeCapacity(.{
-                    .label = try std.fmt.allocPrint(arena, "{d}", .{i}),
+                    .label = try arena.print("{d}", .{i}),
                     .kind = .Field,
-                    .detail = try std.fmt.allocPrint(arena, "{d}: {f}", .{ i, tuple_ty.fmt(ip) }),
+                    .detail = try arena.print("{d}: {f}", .{ i, tuple_ty.fmt(ip) }),
                 });
             }
         },
