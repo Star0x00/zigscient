@@ -1,0 +1,118 @@
+const std = @import("std");
+const kit = @import("kit");
+
+const helper = @import("../harness/helper.zig");
+const Context = @import("../harness/context.zig").Context;
+
+const types = kit.lsp.types;
+const offsets = kit.offsets;
+
+const allocator: std.mem.Allocator = std.testing.allocator;
+
+test "empty" {
+    try testSelectionRange("<>", &.{});
+}
+
+test "smoke" {
+    try testSelectionRange(
+        \\fn main() void {
+        \\    const x = 1 <>+ 1;
+        \\}
+    , &.{ "1 + 1", "const x = 1 + 1", "{\n    const x = 1 + 1;\n}" });
+}
+
+test "function parameter" {
+    try testSelectionRange(
+        \\fn f(x: i32, y: <>struct {}, z: f32) void {
+        \\
+        \\}
+    , &.{ "struct {}", "y: struct {}", "fn f(x: i32, y: struct {}, z: f32) void" });
+}
+
+test "variadic function" {
+    try testSelectionRange(
+        \\fn foo(...<>) void {}
+    , &.{
+        "...",
+        "fn foo(...) void",
+    });
+}
+
+test "cancelled token exits before scanning" {
+    var ctx: Context = try .init();
+    defer ctx.deinit();
+
+    const test_uri = try ctx.addDocument(.{
+        .source =
+        \\fn f() void {}
+        ,
+    });
+    const handle = ctx.server.document_store.getHandle(test_uri) orelse return error.MissingHandle;
+
+    const positions = [_]types.Position{.{ .line = 0, .character = 0 }};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Non-vacuous baseline: the same input produces ranges when not cancelled.
+    const full = (try kit.selection_range.generateSelectionRanges(
+        arena.allocator(),
+        handle,
+        &positions,
+        .@"utf-16",
+        null,
+    )) orelse return error.InvalidResponse;
+    try std.testing.expect(full.len > 0);
+
+    // Cancelled before the scan: the per-position check must exit with an
+    // empty result (the verdict layer then answers RequestCancelled).
+    // Removing the checkpoint makes this return `full`.
+    var token = kit.cancel.Token{ .id = .{ .number = 1 }, .method = "textDocument/selectionRange" };
+    token.cancelled.store(true, .release);
+    const cancelled = (try kit.selection_range.generateSelectionRanges(
+        arena.allocator(),
+        handle,
+        &positions,
+        .@"utf-16",
+        &token,
+    )) orelse return error.InvalidResponse;
+    try std.testing.expectEqual(@as(usize, 0), cancelled.len);
+}
+
+fn testSelectionRange(source: []const u8, want: []const []const u8) !void {
+    var phr = try helper.collectClearPlaceholders(allocator, source);
+    defer phr.deinit(allocator);
+
+    var ctx: Context = try .init();
+    defer ctx.deinit();
+
+    const test_uri = try ctx.addDocument(.{ .source = phr.new_source });
+
+    const position = offsets.locToRange(phr.new_source, phr.locations.items(.new)[0], .@"utf-16").start;
+
+    const params: types.SelectionRange.Params = .{
+        .textDocument = .{ .uri = test_uri },
+        .positions = &.{position},
+    };
+    const response = try ctx.server.sendRequestSync(ctx.arena.allocator(), "textDocument/selectionRange", params);
+
+    const selectionRanges: []const types.SelectionRange = response orelse {
+        std.debug.print("Server returned `null` as the result\n", .{});
+        return error.InvalidResponse;
+    };
+
+    var got: std.ArrayList([]const u8) = .empty;
+    defer got.deinit(allocator);
+
+    var it: ?*const types.SelectionRange = &selectionRanges[0];
+    while (it) |r| {
+        const slice = offsets.rangeToSlice(phr.new_source, r.range, .@"utf-16");
+        try got.append(allocator, slice);
+        it = r.parent;
+    }
+    const last = got.pop().?;
+    try std.testing.expectEqualStrings(phr.new_source, last);
+    try std.testing.expectEqual(want.len, got.items.len);
+    for (want, got.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
