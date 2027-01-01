@@ -3,8 +3,8 @@
 const std = @import("std");
 const assert = std.safety.assert;
 const builtin = @import("builtin");
-const kit = @import("kit");
-const DocumentScope = kit.DocumentScope;
+const stk = @import("stk");
+const DocumentScope = stk.DocumentScope;
 
 pub const print_ast = @import("print_ast.zig");
 
@@ -233,7 +233,7 @@ pub fn renderLineDiff(
     var diff_list = diff(allocator, expected, actual) catch @panic("OOM");
     defer diff_list.deinit(allocator);
 
-    const stderr = std.debug.lockStderr(&.{}).terminal();
+    var stderr = std.debug.lockStderr(&.{}).terminal();
     defer std.debug.unlockStderr();
 
     std.debug.print(" \n====== expected this output: =========\n", .{});
@@ -244,11 +244,11 @@ pub fn renderLineDiff(
     std.debug.print("\n============ difference: =============\n", .{});
 
     for (diff_list.items(.operation), diff_list.items(.text)) |op, text| {
-        stderr.setColor(switch (op) {
+        stderr.updateStyle(.{ .color = switch (op) {
             .insert => .green,
             .delete => .red,
-            .equal => .reset,
-        }) catch {};
+            .equal => .default,
+        } }) catch {};
         stderr.writer.writeAll(switch (op) {
             .insert => "+ ",
             .delete => "- ",
@@ -256,7 +256,7 @@ pub fn renderLineDiff(
         }) catch {};
         printLine(text);
     }
-    stderr.setColor(.reset) catch {};
+    stderr.setStyle(.reset) catch {};
     stderr.writer.writeAll("␃") catch {}; // End of Text symbol (ETX)
     std.debug.print("\n======================================\n", .{});
 }

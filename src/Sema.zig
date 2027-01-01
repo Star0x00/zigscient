@@ -3625,7 +3625,7 @@ fn resolveComptimeKnownAllocPtr(sema: *Sema, block: *Block, alloc: Air.Inst.Ref,
                     const tag_val = try pt.enumValueFieldIndex(.fromInterned(union_obj.enum_tag_type), idx);
                     const store_val = try pt.unionValue(maybe_union_ty, tag_val, payload_val);
                     try sema.storePtrVal(block, .unneeded, .fromInterned(decl_parent_ptr), store_val, maybe_union_ty);
-                };
+                }
                 break :ptr (try Value.fromInterned(decl_parent_ptr).ptrField(idx, pt)).toIntern();
             },
             .elem => |idx| ptr: {
@@ -8899,7 +8899,7 @@ fn checkReturnTypeAndCallConv(
                 @"callconv", ArchListFormatter{ .archs = allowed_archs },
             });
         },
-        .bad_backend => |bad_backend| if (zcu.kit_document_store) |_| {
+        .bad_backend => |bad_backend| if (zcu.stk_document_store) |_| {
             // We're not concerned
         } else return sema.fail(block, callconv_src, "calling convention '{t}' not supported by compiler backend '{t}'", .{
             @"callconv", bad_backend,
@@ -19513,7 +19513,7 @@ fn zirArrayInit(
         } else {
             dest.* = Air.internedToRef(sentinel_val.?.toIntern());
             break;
-        };
+        }
 
         const arg = args[i + 1];
         const resolved_arg = sema.resolveInst(arg);

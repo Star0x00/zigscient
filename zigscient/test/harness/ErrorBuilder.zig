@@ -2,9 +2,9 @@ const std = @import("std");
 const assert = std.safety.assert;
 const builtin = @import("builtin");
 
-const kit = @import("kit");
+const stk = @import("stk");
 
-const offsets = kit.offsets;
+const offsets = stk.offsets;
 
 const ErrorBuilder = @This();
 
@@ -296,20 +296,20 @@ fn render(context: FormatContext, writer: *std.Io.Writer) std.Io.Writer.Error!vo
                     .info => "info",
                     .debug => "debug",
                 };
-                const color: std.Io.Terminal.Color = switch (item.level) {
+                const color: std.Io.Terminal.Style.Color = switch (item.level) {
                     .err => .red,
                     .warn => .yellow,
                     .info => .white,
                     .debug => .white,
                 };
-                const terminal: std.Io.Terminal = .{
+                var terminal: std.Io.Terminal = .{
                     .writer = writer,
                     .mode = context.terminal_mode,
                     .style = .reset,
                 };
-                terminal.setColor(color) catch {};
+                terminal.updateStyle(.{ .color = color }) catch {};
                 try writer.print(" {s}: ", .{level_txt});
-                terminal.setColor(.reset) catch {};
+                terminal.setStyle(.reset) catch {};
                 try writer.writeAll(item.message);
             }
         }
